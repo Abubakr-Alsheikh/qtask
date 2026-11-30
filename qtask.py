@@ -9,13 +9,15 @@ Exit codes:
   1    unexpected, file, git or database error
   2    bad usage or invalid value, or not in a git repo when the command needs one
        (also an unknown area, a bug without Steps/Expected/Actual, an incomplete handback,
-       an unknown --fields name or report section)
+       an unknown --fields name or report section, a command that needs to know who you are
+       and cannot tell)
   3    another agent holds a valid claim
   4    a rule refused the action (closed, blocked, open question, child or checklist item,
        no evidence, prefix taken, task IDs found by scan, text blocked from publishing,
        already published, a hub command that needs a terminal, a parked status with no
-       reason, a review action on a task not in review, a hand-off pack inside a repo)
-  5    task, comment, checklist item, commit, context file or part not found
+       reason, a review action on a task not in review, a hand-off pack inside a repo,
+       a code name that a running session holds)
+  5    task, comment, checklist item, commit, context file, part or agent not found
   130  stopped with Ctrl-C
 
 Needs SQLite 3.24 or newer with JSON functions, and git 2.31 or newer to detect projects,
@@ -26,7 +28,13 @@ localhost only.
 
 Environment:
   QTASK_HOME    data folder, an absolute path, default ~/.qtask
-  QTASK_AGENT   agent name when --agent is absent, default "unknown"
+  QTASK_AGENT   agent label when --agent is absent. Without one, the label is the session's
+                code name, else "unknown"
+  QTASK_AGENT_CODE  the code name to use, for a bot with a fixed name, or as the SessionStart
+                    hook exports it
+  QTASK_SESSION_ID, CLAUDE_CODE_SESSION_ID  the session ID qtask derives a code name from
+  QTASK_CLAUDE_SESSIONS  folder of the harness's session records, default ~/.claude/sessions.
+                         qtask reads them to tell whether an agent's session still runs.
   QTASK_LIMIT   rows per page of a list when --limit is absent, 1 to 100, default 20;
                 0 prints every row
   QTASK_NO_FTS  when set while the database is created, skips FTS5 and search
@@ -45,14 +53,17 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import hashlib
 import json
 import math
 import os
 import random
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -61,7 +72,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -173,7 +184,7 @@ MIN_SQLITE = (3, 24, 0)
 BACKUPS_KEPT = 7
 BACKUP_TABLES = (
     "schema_version", "meta", "projects", "tasks", "comments", "links", "events", "commits", "todos",
-    "hub_links", "areas", "context_files", "views",
+    "hub_links", "areas", "context_files", "views", "agents", "participants",
 )
 GIT_TIMEOUT = 15
 SCAN_TIMEOUT = 120
@@ -815,9 +826,128 @@ def migrate_12(conn):
     ])
 
 
+def migrate_13(conn):
+    """
+    Agent identity. agents holds one row per code name: a session (code minted from its ID), a
+    subagent (PARENT/NAME), a fixed name, a person, or a legacy name from before code names.
+    participants holds who worked on which task and in which role. Events, comments, commits and
+    claims gain a nullable code column beside the name they keep. Adds only.
+    """
+    conn.execute(
+        """CREATE TABLE agents (
+            code TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'session',
+            label TEXT,
+            session_id TEXT,
+            session_name TEXT,
+            names TEXT NOT NULL DEFAULT '[]',
+            parent_code TEXT,
+            host TEXT,
+            cwd TEXT,
+            alias_of TEXT,
+            note TEXT,
+            no_task_reason TEXT,
+            no_task_at TEXT,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX idx_agents_session ON agents(session_id)")
+    conn.execute(
+        """CREATE TABLE participants (
+            task_id TEXT NOT NULL REFERENCES tasks(id),
+            agent_code TEXT NOT NULL,
+            role TEXT NOT NULL,
+            session_name TEXT,
+            first_at TEXT NOT NULL,
+            last_at TEXT NOT NULL,
+            events INTEGER NOT NULL DEFAULT 0,
+            did TEXT,
+            PRIMARY KEY (task_id, agent_code, role)
+        )"""
+    )
+    conn.execute("CREATE INDEX idx_participants_agent ON participants(agent_code)")
+    conn.execute("ALTER TABLE events ADD COLUMN agent_code TEXT")
+    conn.execute("ALTER TABLE comments ADD COLUMN author_code TEXT")
+    conn.execute("ALTER TABLE commits ADD COLUMN agent_code TEXT")
+    conn.execute("ALTER TABLE tasks ADD COLUMN claimed_code TEXT")
+    # A claim that ends or changes hands drops the old holder's code, whichever statement did it.
+    conn.execute(
+        """CREATE TRIGGER tasks_claim_code AFTER UPDATE OF claimed_by ON tasks
+           WHEN new.claimed_by IS NOT old.claimed_by AND old.claimed_code IS NOT NULL
+                AND new.claimed_code IS old.claimed_code
+           BEGIN UPDATE tasks SET claimed_code = NULL WHERE id = new.id; END"""
+    )
+    backfill_agents(conn)
+
+
+def backfill_agents(conn):
+    """
+    Fill agents and participants from history. Each name becomes a legacy row, or a person when it
+    is the developer or a name only written with --as. On a task, a name that claimed it is the
+    owner, one that approved or rejected it a reviewer, any other writer a worker. Creating a
+    task counts as nothing.
+    """
+    skip = (UNKNOWN_AGENT, SYSTEM_ACTOR)
+    seen, actors, work = {}, set(), {}
+
+    def note(name, at):
+        if name and name.strip() and name not in skip and at:
+            span = seen.setdefault(name, [at, at])
+            span[0], span[1] = min(span[0], at), max(span[1], at)
+
+    def count(entry, key, at):
+        span = entry[key]
+        if span is None:
+            entry[key] = [at, at, 1]
+        else:
+            span[0], span[1], span[2] = min(span[0], at), max(span[1], at), span[2] + 1
+
+    for task_id, actor, field, new, at in conn.execute(
+        "SELECT task_id, actor, field, new, at FROM events ORDER BY id"
+    ).fetchall():
+        note(actor, at)
+        actors.add(actor)
+        if actor in skip or not actor.strip() or field in ("created", "duplicate_reason"):
+            continue
+        entry = work.setdefault((task_id, actor), {"claimed": False, "review": None, "work": None})
+        if field == "claim_takeover" or (field == "claimed_by" and new == actor):
+            entry["claimed"] = True
+        review = field == "comment" and re.match(r"#\d+ review\b", new or "")
+        count(entry, "review" if review else "work", at)
+    for name, at in conn.execute("SELECT author, created_at FROM comments").fetchall():
+        note(name, at)
+    for name, at in conn.execute("SELECT agent, added_at FROM commits").fetchall():
+        note(name, at)
+    for name, at in conn.execute("SELECT claimed_by, updated_at FROM tasks WHERE claimed_by IS NOT NULL").fetchall():
+        note(name, at)
+    conn.executemany(
+        "INSERT OR IGNORE INTO agents(code, kind, label, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)",
+        [
+            (name, "person" if name == DEVELOPER or name not in actors else "legacy", name, first, last)
+            for name, (first, last) in sorted(seen.items())
+        ],
+    )
+    rows = []
+    for (task_id, actor), entry in work.items():
+        done, review = entry["work"], entry["review"]
+        if entry["claimed"]:
+            parts = [("owner", done or review)] + ([("reviewer", review)] if review and done else [])
+        elif review:
+            both = [min(review[0], done[0]), max(review[1], done[1]), review[2] + done[2]] if done else review
+            parts = [("reviewer", both)]
+        else:
+            parts = [("worker", done)]
+        rows += [(task_id, actor, role, span[0], span[1], span[2]) for role, span in parts]
+    conn.executemany(
+        "INSERT OR IGNORE INTO participants(task_id, agent_code, role, first_at, last_at, events) VALUES (?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+
+
 MIGRATIONS = {
     1: migrate_1, 2: migrate_2, 3: migrate_3, 4: migrate_4, 5: migrate_5, 6: migrate_6, 7: migrate_7,
-    8: migrate_8, 9: migrate_9, 10: migrate_10, 11: migrate_11, 12: migrate_12,
+    8: migrate_8, 9: migrate_9, 10: migrate_10, 11: migrate_11, 12: migrate_12, 13: migrate_13,
 }
 
 
@@ -899,6 +1029,13 @@ class Ctx:
         self.conn = conn
         self.args = args
         self.agent = args.agent
+        # Who runs the command: resolve_identity fills these. label is --agent or QTASK_AGENT.
+        self.label = None if args.agent == UNKNOWN_AGENT else args.agent
+        self.label_source = getattr(args, "label_source", None)
+        self.code = self.kind = self.base = self.code_source = self.session_id = None
+        self.minted = False
+        self.role = None  # A command sets it to name the role its writes record.
+        self._records = None
         self.backup_due = False
         self.committed = False
         self.sent = False  # A request changed the hub, so running the command again would repeat it.
@@ -914,6 +1051,12 @@ class Ctx:
         if self._cfg is None:
             self._cfg = settings_for(self.conn, self.cfg_project())
         return self._cfg
+
+    def records(self):
+        """The harness's session records, read once per command."""
+        if self._records is None:
+            self._records = read_session_records()
+        return self._records
 
     def cfg_project(self):
         if getattr(self.args, "all", False):
@@ -997,21 +1140,28 @@ def log_event(ctx, task_id, field, old, new, at=None):
     """Log a change. An event by the claim holder also extends the claim: the lease follows activity."""
     at = at or now()
     ctx.conn.execute(
-        "INSERT INTO events(task_id, actor, field, old, new, at) VALUES (?, ?, ?, ?, ?, ?)",
-        (task_id, ctx.agent, field, old, new, at),
+        "INSERT INTO events(task_id, actor, field, old, new, at, agent_code) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (task_id, ctx.agent, field, old, new, at, ctx.code),
     )
     if ctx.agent in (UNKNOWN_AGENT, SYSTEM_ACTOR):
         return
     row = ctx.conn.execute(
-        "SELECT claimed_by, claim_expires_at, claim_ttl_hours FROM tasks WHERE id = ?", (task_id,)
+        "SELECT claimed_by, claimed_code, claim_expires_at, claim_ttl_hours, status FROM tasks WHERE id = ?",
+        (task_id,),
     ).fetchone()
-    if row and row["claimed_by"] == ctx.agent and row["claim_expires_at"] and row["claim_expires_at"] > at:
+    if not row:
+        return
+    holder = bool(holds_claim(ctx, row) and row["claim_expires_at"] and row["claim_expires_at"] > at)
+    if holder:
         hours = row["claim_ttl_hours"] or DEFAULT_TTL_HOURS
         until = iso(parse_iso(at) + timedelta(hours=hours))
         ctx.conn.execute(
             "UPDATE tasks SET claim_active_at = ?, claim_expires_at = max(claim_expires_at, ?) WHERE id = ?",
             (at, until, task_id),
         )
+        if ctx.code and not row["claimed_code"]:
+            stamp_claim(ctx, task_id)  # A claim taken by name before this session had a code.
+    record_participant(ctx, task_id, field, at, holder, row["status"])
 
 
 def release_status(conn, row):
@@ -1275,6 +1425,8 @@ def load_inputs(args):
     """Read file and stdin inputs once, before any database retry."""
     if getattr(args, "command", None) == "todo":
         prepare_todo(args)
+    if getattr(args, "command", None) == "hook":
+        args.hook_input = read_hook_input()
     body_file = getattr(args, "body_file", None)
     if hasattr(args, "text"):
         if body_file is not None:
@@ -2139,6 +2291,748 @@ def run_backup(conn):
     return db_path, jsonl_path
 
 
+# ------------------------------------------------------------------ identity
+
+ROLES = ("owner", "worker", "reviewer", "lead")
+AGENT_KINDS = ("session", "subagent", "fixed", "person", "legacy")
+GATE_MODES = ("auto", "off", "remind", "block")
+GATE_TRIAL_HOURS = 24
+GATE_STARTED_KEY = "gate_started"
+HOOKS = ("session-start", "prompt", "pre-tool", "subagent-start")
+GATED_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+SHELL_TOOLS = ("Bash", "PowerShell")
+_WORD = r"""(?:[^\s"';&|()]|"[^"]*"|'[^']*')+"""
+# git in command position: wrappers such as sudo or env and VAR=value first, a path or .exe allowed,
+# then global options (values may be quoted), then the commit subcommand.
+GIT_COMMIT_RE = re.compile(
+    r"\s*(?:(?:sudo|command|env|exec|nohup|time|then|do|else)\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*"
+    rf"|[A-Za-z_]\w*=(?:{_WORD})?\s+)*"
+    r"""(?:"(?:[^"\n]*[\\/])?[Gg]it(?:\.exe)?"|'(?:[^'\n]*[\\/])?[Gg]it(?:\.exe)?'|(?:[^\s"';&|()]*[\\/])?[Gg]it(?:\.exe)?)"""
+    rf"(?:\s+(?:-[cC]\s+{_WORD}|--(?:git-dir|work-tree|namespace|config-env|exec-path)\s+{_WORD}|--?[\w-]+(?:={_WORD})?))*"
+    r"\s+commit(?![\w.-])"
+)
+SEEN_SECONDS = 60
+SEEN_BUSY_MS = 250
+SESSION_FILES = 500
+NAMES_KEPT = 20
+CODE_WIDTHS = (2, 4, 6, 8, 12, 16)
+CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,59}(?:/\S{1,60})?")
+SILENT_FIELDS = ("created", "duplicate_reason")  # Creating a task is not working on it.
+CODE_ADJECTIVES = (
+    "amber", "azure", "brisk", "calm", "cedar", "clear", "coral", "crisp", "dusky", "eager", "early", "fair",
+    "fleet", "fresh", "frosty", "gentle", "glad", "golden", "grand", "green", "hazel", "ivory", "jade", "keen",
+    "kind", "light", "lilac", "lively", "lucky", "maple", "mellow", "merry", "mild", "misty", "noble", "olive",
+    "opal", "pale", "pearl", "plain", "proud", "quick", "quiet", "rapid", "ruby", "rustic", "sandy", "sharp",
+    "silent", "silver", "slate", "snowy", "solid", "spry", "steady", "stout", "sunny", "tawny", "tidy", "vivid",
+    "warm", "wild", "wise", "young",
+)
+CODE_NOUNS = (
+    "badger", "beaver", "bison", "crane", "deer", "dove", "eagle", "egret", "falcon", "ferret", "finch", "fox",
+    "gecko", "goose", "hare", "hawk", "heron", "ibex", "jackal", "jay", "kestrel", "kite", "koala", "lark",
+    "lemur", "lynx", "magpie", "marten", "mole", "moose", "newt", "orca", "oriole", "osprey", "otter", "owl",
+    "panda", "parrot", "pelican", "pika", "plover", "puffin", "quail", "rabbit", "raven", "robin", "salmon",
+    "seal", "shrew", "sparrow", "stork", "swan", "tern", "thrush", "tiger", "toucan", "trout", "turtle", "vole",
+    "walrus", "weasel", "wolf", "wren", "zebra",
+)
+
+
+def env_text(name):
+    return (os.environ.get(name) or "").strip()
+
+
+def this_host():
+    try:
+        return socket.gethostname() or None
+    except OSError:
+        return None
+
+
+def mint_code(session_id, width=2):
+    """The code name of a session: two words and a hex tail, all from the hash of its ID."""
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    adjective = CODE_ADJECTIVES[int(digest[0:2], 16) % len(CODE_ADJECTIVES)]
+    noun = CODE_NOUNS[int(digest[2:4], 16) % len(CODE_NOUNS)]
+    return f"{adjective}-{noun}-{digest[4:4 + width]}"
+
+
+def pid_running(pid):
+    """True when a process with this ID runs. Never signals it: on Windows os.kill would end it."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # Access denied: it runs, under another user.
+            try:
+                code = wintypes.DWORD()
+                return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+            finally:
+                kernel.CloseHandle(handle)
+        except (ImportError, AttributeError, OSError, ValueError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def sessions_folder():
+    raw = env_text("QTASK_CLAUDE_SESSIONS")
+    if raw:
+        return Path(msys_to_windows(raw))
+    base = env_text("CLAUDE_CONFIG_DIR")
+    return (Path(msys_to_windows(base)) if base else Path.home() / ".claude") / "sessions"
+
+
+def read_session_records():
+    """
+    The harness's session records on this machine, by session ID: display name, status, whether
+    the process runs. The format is internal to the harness and may change, so a file that does
+    not parse or lacks a field is skipped, and a missing folder gives no records.
+    """
+    records = {}
+    try:
+        files = sorted(sessions_folder().glob("*.json"))[:SESSION_FILES]
+    except OSError:
+        return records
+    for path in files:
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            data, _ = json.JSONDecoder().raw_decode(raw.lstrip("﻿ \t\r\n"))  # Trailing bytes happen.
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("sessionId"), str) or not data["sessionId"]:
+            continue
+        texts = {
+            key: data[key].strip() if isinstance(data.get(key), str) and data[key].strip() else None
+            for key in ("name", "status", "cwd")
+        }
+        updated = data.get("updatedAt")
+        record = {
+            "session_id": data["sessionId"], **texts,
+            "updated": updated if isinstance(updated, (int, float)) and not isinstance(updated, bool) else 0,
+            "running": pid_running(data.get("pid")),
+        }
+        old = records.get(record["session_id"])
+        if old is None or (record["running"], record["updated"]) > (old["running"], old["updated"]):
+            records[record["session_id"]] = record
+    return records
+
+
+def agent_row(conn, code, follow=True):
+    """The registry row of a code. follow: a row adopted by another one gives that one."""
+    row = conn.execute("SELECT * FROM agents WHERE code = ?", (code,)).fetchone()
+    for _ in range(5):
+        if not (follow and row and row["alias_of"]):
+            break
+        target = conn.execute("SELECT * FROM agents WHERE code = ?", (row["alias_of"],)).fetchone()
+        if target is None:
+            break
+        row = target
+    return row
+
+
+def session_row(conn, session_id):
+    return conn.execute(
+        "SELECT * FROM agents WHERE session_id = ? AND kind = 'session' AND alias_of IS NULL "
+        "ORDER BY first_seen LIMIT 1",
+        (session_id,),
+    ).fetchone()
+
+
+@contextlib.contextmanager
+def short_tx(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+        raise
+
+
+def insert_agent(conn, code, kind, label=None, session_id=None, parent=None, at=None):
+    at = at or now()
+    conn.execute(
+        "INSERT OR IGNORE INTO agents(code, kind, label, session_id, parent_code, host, first_seen, last_seen) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (code, kind, label, session_id, parent, this_host(), at, at),
+    )
+
+
+def session_agent(ctx, session_id, label):
+    """The row of a session, minted on its first command. A taken code gets a longer hex tail."""
+    conn = ctx.conn
+    row = session_row(conn, session_id)
+    if row is not None:
+        return row
+    with short_tx(conn):
+        row = session_row(conn, session_id)
+        if row is None:
+            code = next(
+                (c for c in (mint_code(session_id, w) for w in CODE_WIDTHS)
+                 if not conn.execute("SELECT 1 FROM agents WHERE code = ?", (c,)).fetchone()),
+                f"{mint_code(session_id, 2)}-{uuid.uuid4().hex[:8]}",
+            )
+            insert_agent(conn, code, "session", label, session_id)
+            ctx.minted = True
+    return session_row(conn, session_id)
+
+
+def fixed_names(ctx):
+    """Names from the fixed_agents setting of the global layers: each is its own code, never minted."""
+    try:
+        return settings_for(ctx.conn, None).get("fixed_agents")
+    except QtaskError:
+        return ()  # A broken settings file: the command that reads the settings reports it.
+
+
+def resolve_identity(ctx, session_id=None):
+    """
+    Work out who runs this command. The label is --agent or QTASK_AGENT, as before. The code comes
+    from QTASK_AGENT_CODE, else from the session ID (QTASK_SESSION_ID, CLAUDE_CODE_SESSION_ID),
+    else there is none and qtask behaves as it did before code names. Inside a session, a label
+    other than the session's own is a subagent: PARENT/LABEL.
+    """
+    conn = ctx.conn
+    label = ctx.label
+    sid = session_id or env_text("QTASK_SESSION_ID") or env_text("CLAUDE_CODE_SESSION_ID")
+    ctx.session_id, ctx.code, ctx.kind, ctx.base, ctx.code_source = sid or None, None, None, None, None
+    ctx.agent = label or UNKNOWN_AGENT
+    if label == DEVELOPER:
+        ctx.code, ctx.kind, ctx.code_source = label, "person", "name"
+        return
+    if label and label.casefold() in fixed_names(ctx):
+        ctx.code, ctx.kind, ctx.code_source = label, "fixed", "fixed_agents"
+        return
+    base = source = None
+    env_code = env_text("QTASK_AGENT_CODE")
+    if env_code:
+        if not CODE_RE.fullmatch(env_code):
+            raise usage_error(
+                f"QTASK_AGENT_CODE takes a short name of letters, digits, dots and dashes. Got {env_code!r}.",
+                "bad_code",
+            )
+        row = agent_row(conn, env_code)
+        if row is None and (not sid or session_row(conn, sid) is None):
+            with short_tx(conn):
+                insert_agent(conn, env_code, "session" if sid else "fixed", label, sid or None)
+            row = agent_row(conn, env_code)
+        elif row is not None and row["kind"] == "session" and sid and row["session_id"] != sid:
+            row = None  # A variable left by an earlier session of this terminal: the session ID wins.
+        if row is not None:
+            base, source = row, "QTASK_AGENT_CODE"
+    if base is None and sid:
+        base, source = session_agent(ctx, sid, label), "session"
+    if base is None:
+        return
+    if (base["kind"] == "session" and base["label"] is None and label
+            and label not in (base["code"], UNKNOWN_AGENT, SYSTEM_ACTOR)):
+        # A row with no label (minted by a hook or a bare command): the first label used is the session's own.
+        with short_tx(conn):
+            current = agent_row(conn, base["code"], follow=False)
+            if current is not None and current["label"] is None:
+                own_label(conn, current, label)
+        base = agent_row(conn, base["code"], follow=False) or base
+    ctx.base, ctx.code_source = base, source
+    if base["kind"] != "session" or label is None or label in (base["code"], base["label"]):
+        ctx.code, ctx.kind = base["code"], base["kind"]
+        if label is None:
+            ctx.agent = base["label"] or base["code"]
+    else:
+        ctx.code, ctx.kind = f"{base['code']}/{label}", "subagent"
+    touch_seen(ctx)
+
+
+def touch_seen(ctx):
+    """Refresh last_seen and the session's display name, at most once a minute. Gives up when the database is busy."""
+    base, at = ctx.base, now()
+    fresh = base["last_seen"] and (parse_iso(at) - parse_iso(base["last_seen"])).total_seconds() < SEEN_SECONDS
+    if fresh and not ctx.minted:
+        return
+    name = None
+    if base["kind"] == "session" and base["session_id"]:
+        name = (ctx.records().get(base["session_id"]) or {}).get("name")
+    names = json.loads(base["names"] or "[]")
+    if name and name != base["session_name"]:
+        names = [*names, {"name": name, "since": at}][-NAMES_KEPT:]
+    conn = ctx.conn
+    conn.execute(f"PRAGMA busy_timeout = {SEEN_BUSY_MS}")
+    try:
+        conn.execute(
+            "UPDATE agents SET last_seen = ?, session_name = coalesce(?, session_name), names = ?, host = ?, cwd = ? "
+            "WHERE code = ?",
+            (at, name, json.dumps(names, ensure_ascii=False), this_host(), os.getcwd(), base["code"]),
+        )
+    except sqlite3.OperationalError as exc:
+        if not transient_db_error(exc):
+            raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_MS}")
+    ctx.base = agent_row(conn, base["code"], follow=False) or base
+
+
+def holds_claim(ctx, row):
+    """True when the claim on this task row is the caller's. Codes decide when both sides have one."""
+    if not row["claimed_by"] or ctx.agent in (UNKNOWN_AGENT, SYSTEM_ACTOR):
+        return False
+    if row["claimed_code"] and ctx.code:
+        return row["claimed_code"] == ctx.code
+    return row["claimed_by"] == ctx.agent
+
+
+def stamp_claim(ctx, task_id):
+    """Write the caller's code on its claim. A statement of its own, after the one that set the holder."""
+    ctx.conn.execute("UPDATE tasks SET claimed_code = ? WHERE id = ?", (ctx.code, task_id))
+
+
+def my_names(ctx, agent):
+    """The names that address an agent in to_agent: its label, and its code when it is the caller."""
+    names = [agent]
+    if agent == ctx.agent and ctx.code and ctx.code != agent:
+        names.append(ctx.code)
+    return names
+
+
+def ensure_agent(ctx, key, at=None):
+    """The registry code to record for a name or code, inside the caller's write transaction."""
+    conn = ctx.conn
+    row = conn.execute("SELECT code, alias_of FROM agents WHERE code = ?", (key,)).fetchone()
+    if row is None:
+        mine = key == ctx.code
+        kind = (ctx.kind if mine else None) or ("person" if key == DEVELOPER else "legacy")
+        parent = ctx.base["code"] if mine and kind == "subagent" and ctx.base is not None else None
+        insert_agent(conn, key, kind, ctx.agent if mine else key, None, parent, at)
+        return key
+    return agent_row(conn, key)["code"] if row["alias_of"] else key
+
+
+def upsert_participant(ctx, task_id, key, role, at, did=None, count=1):
+    name = ctx.base["session_name"] if ctx.base is not None and key == ctx.code else None
+    ctx.conn.execute(
+        "INSERT INTO participants(task_id, agent_code, role, session_name, first_at, last_at, events, did) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id, agent_code, role) DO UPDATE SET "
+        "last_at = max(last_at, excluded.last_at), events = events + excluded.events, "
+        "did = coalesce(excluded.did, did)",
+        (task_id, key, role, name, at, at, count, did),
+    )
+    ctx.conn.execute("UPDATE agents SET last_seen = ? WHERE code = ? AND last_seen < ?", (at, key, at))
+
+
+def record_participant(ctx, task_id, field, at, holder, status):
+    """
+    Note that the caller worked on a task. The claim holder is the owner; approve, reject and a
+    comment on someone else's task in review make a reviewer; split makes a lead; a command can
+    name the role (ctx.role); every other write keeps the role the agent has, else worker.
+    """
+    if field in SILENT_FIELDS or ctx.agent in (UNKNOWN_AGENT, SYSTEM_ACTOR):
+        return
+    conn = ctx.conn
+    key = ensure_agent(ctx, ctx.code or ctx.agent, at)
+    role = ctx.role
+    if role is None and holder:
+        role = "owner"
+    if role is None and field == "split":
+        role = "lead"
+    if role is None and status == "needs_review" and field == "comment":
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if submitter(conn, row) != ctx.agent:
+            role = "reviewer"
+    if role is None:
+        last = conn.execute(
+            "SELECT role FROM participants WHERE task_id = ? AND agent_code = ? ORDER BY last_at DESC, rowid DESC LIMIT 1",
+            (task_id, key),
+        ).fetchone()
+        role = last["role"] if last else "worker"
+    upsert_participant(ctx, task_id, key, role, at)
+
+
+def name_participant(ctx, task_id, name, role, at=None):
+    """Record someone a command names, such as the --owner of set, without counting an event."""
+    name = (name or "").strip()
+    if not name or name in (UNKNOWN_AGENT, SYSTEM_ACTOR):
+        return
+    at = at or now()
+    upsert_participant(ctx, task_id, ensure_agent(ctx, name, at), role, at, count=0)
+
+
+def record_lead(ctx, task_id):
+    """The session that hands a task to another agent (prompt, export --pack) leads it."""
+    base = ctx.base
+    if base is None or base["kind"] != "session":
+        return
+    with contextlib.suppress(sqlite3.OperationalError):
+        with short_tx(ctx.conn):
+            upsert_participant(ctx, task_id, base["code"], "lead", now(), count=0)
+
+
+def merge_agents(conn, old, new):
+    """Move what an adopted row holds to the row that adopted it: its roles on tasks."""
+    conn.execute(
+        "INSERT INTO participants(task_id, agent_code, role, session_name, first_at, last_at, events, did) "
+        "SELECT task_id, ?, role, session_name, first_at, last_at, events, did FROM participants WHERE agent_code = ? "
+        "ON CONFLICT(task_id, agent_code, role) DO UPDATE SET first_at = min(first_at, excluded.first_at), "
+        "last_at = max(last_at, excluded.last_at), events = events + excluded.events, "
+        "did = coalesce(did, excluded.did)",
+        (new, old),
+    )
+    conn.execute("DELETE FROM participants WHERE agent_code = ?", (old,))
+    conn.execute("UPDATE agents SET alias_of = ?, session_id = NULL WHERE code = ?", (new, old))
+    conn.execute("UPDATE agents SET alias_of = ? WHERE alias_of = ?", (new, old))
+
+
+def own_label(conn, base, label):
+    """Make a label the session's own. Its claims follow; work done under it as a subagent joins the session."""
+    code = base["code"]
+    conn.execute("UPDATE agents SET label = ? WHERE code = ?", (label, code))
+    under = agent_row(conn, f"{code}/{label}", follow=False)
+    if under is not None and not under["alias_of"]:
+        move_claims(conn, "claimed_code = ?", (under["code"],), label, code)
+        merge_agents(conn, under["code"], code)
+    return move_claims(conn, "claimed_code = ?", (code,), label, code)
+
+
+def move_claims(conn, where, params, label, code):
+    """Give the claims that match to a label and code. Two statements, so the trigger keeps the new code."""
+    ids = [r["id"] for r in conn.execute(f"SELECT id FROM tasks WHERE claimed_by IS NOT NULL AND {where}", params)]
+    for task_id in ids:
+        conn.execute("UPDATE tasks SET claimed_by = ? WHERE id = ?", (label, task_id))
+        conn.execute("UPDATE tasks SET claimed_code = ? WHERE id = ?", (code, task_id))
+    return ids
+
+
+def liveness_of(ctx, agent):
+    """(state, session record or None). live: its session record exists here and the process runs."""
+    if agent["kind"] in ("fixed", "person"):
+        return "fixed", None
+    source = agent
+    if agent["kind"] == "subagent" and agent["parent_code"]:
+        source = agent_row(ctx.conn, agent["parent_code"]) or agent
+    here = not source["host"] or source["host"] == this_host()
+    if source["session_id"] and here:
+        record = ctx.records().get(source["session_id"])
+        if record is not None:
+            return ("live" if record["running"] else "gone"), record
+    cutoff = iso(utc_now() - timedelta(hours=settings_for(ctx.conn, None).get("idle_hours")))
+    return ("recent" if agent["last_seen"] and agent["last_seen"] >= cutoff else "gone"), None
+
+
+def contact_of(ctx, agent, state, record):
+    """How to reach an agent: a message to its session, through its parent, its own channel, or nothing."""
+    label = agent["label"] or agent["code"]
+    if agent["kind"] == "person":
+        return {"via": "ask", "to": label}
+    if agent["kind"] == "fixed":
+        return {"via": "channel", "to": label}
+    if state == "gone":
+        return {"via": "none", "to": None}
+    if agent["kind"] == "subagent":
+        parent = agent_row(ctx.conn, agent["parent_code"]) if agent["parent_code"] else None
+        name = (record or {}).get("name") or (parent["session_name"] if parent else None)
+        return {"via": "parent", "to": name, "parent": agent["parent_code"], "subagent": label}
+    return {"via": "session", "to": (record or {}).get("name") or agent["session_name"]}
+
+
+def agent_info(ctx, agent):
+    state, record = liveness_of(ctx, agent)
+    return {
+        "code": agent["code"], "label": agent["label"] or agent["code"], "kind": agent["kind"],
+        "fixed": agent["kind"] == "fixed", "parent_code": agent["parent_code"],
+        "session_name": (record or {}).get("name") or agent["session_name"],
+        "names": json.loads(agent["names"] or "[]"), "host": agent["host"], "note": agent["note"],
+        "no_task_reason": agent["no_task_reason"], "alias_of": agent["alias_of"],
+        "first_seen": agent["first_seen"], "last_seen": agent["last_seen"],
+        "liveness": state, "status": (record or {}).get("status") if state == "live" else None,
+        "contact": contact_of(ctx, agent, state, record),
+    }
+
+
+def actor_clause(agent):
+    """SQL for the events of one agent: by code, and by name for events from before code names."""
+    return "(agent_code = ? OR (agent_code IS NULL AND actor = ?))", [agent["code"], agent["label"] or agent["code"]]
+
+
+CLAIM_FIELDS = ("claimed_by", "claim_expires_at", "claim_takeover", "joined")
+
+
+def did_text(conn, task, agent, explicit):
+    """
+    (text, source): what an agent did on a task. Its own --did text (note), else the Summary of its
+    hand-back (handback), its done evidence (evidence), or counts of its changes (counts).
+    """
+    if explicit:
+        return explicit, "note"
+    label = agent["label"] or agent["code"]
+    row = conn.execute(
+        "SELECT body FROM comments WHERE task_id = ? AND kind = 'handback' AND (author_code = ? OR "
+        "(author_code IS NULL AND author = ?)) ORDER BY id DESC LIMIT 1",
+        (task["id"], agent["code"], label),
+    ).fetchone()
+    if row:
+        with contextlib.suppress(QtaskError):
+            return one_line(parse_handback(row["body"])["Summary"], 200), "handback"
+    clause, params = actor_clause(agent)
+    if task["evidence"] and conn.execute(
+        f"SELECT 1 FROM events WHERE task_id = ? AND field = 'status' AND new = 'done' AND {clause}",
+        (task["id"], *params),
+    ).fetchone():
+        return one_line(task["evidence"], 200), "evidence"
+    counts = {
+        r["field"]: r["n"] for r in conn.execute(
+            f"SELECT field, count(*) AS n FROM events WHERE task_id = ? AND {clause} GROUP BY field",
+            (task["id"], *params),
+        )
+    }
+    named = (("comment", "comment"), ("commit", "commit"), ("todo", "checklist change"))
+    parts = [plural(counts[field], word) for field, word in named if counts.get(field)]
+    skip = (*dict(named), *SILENT_FIELDS, *CLAIM_FIELDS)
+    other = sum(n for field, n in counts.items() if field not in skip)
+    if other:
+        parts.append(plural(other, "other change" if parts else "change"))
+    return (", ".join(parts) or None), "counts"
+
+
+def task_participants(ctx, task_id, role=None, live=False):
+    """Who worked on a task: owners first, then the latest."""
+    conn = ctx.conn
+    task = conn.execute("SELECT id, evidence FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    people = []
+    for p in conn.execute(
+        "SELECT * FROM participants WHERE task_id = ? ORDER BY last_at DESC, rowid DESC", (task_id,)
+    ).fetchall():
+        agent = agent_row(conn, p["agent_code"], follow=False)
+        if agent is None:
+            continue
+        info = agent_info(ctx, agent)
+        did, source = did_text(conn, task, agent, p["did"])
+        people.append({
+            "code": info["code"], "label": info["label"], "role": p["role"], "kind": info["kind"],
+            "session_name": info["session_name"], "session_name_then": p["session_name"],
+            "first_at": p["first_at"], "last_at": p["last_at"], "events": p["events"],
+            "did": did, "did_source": source if did else None, "liveness": info["liveness"],
+            "status": info["status"], "contact": info["contact"],
+        })
+    if role:
+        people = [p for p in people if p["role"] == role]
+    if live:
+        people = [p for p in people if p["liveness"] == "live"]
+    return sorted(people, key=lambda p: p["role"] != "owner")
+
+
+def is_me(ctx, person):
+    return person["code"] == (ctx.code or ctx.agent) or (not ctx.code and person["label"] == ctx.agent)
+
+
+def person_tag(person):
+    state = person["liveness"] + (f", {person['status']}" if person.get("status") else "")
+    return f"{person['code']} ({person['role']}, {state})"
+
+
+def others_block(ctx, task_id, people=None, lead="Worked on by"):
+    """At most two lines for brief, prompt and claim: who else worked on the task, and how to ask them."""
+    if ctx is None:
+        return []
+    people = [p for p in (task_participants(ctx, task_id) if people is None else people) if not is_me(ctx, p)]
+    if not people:
+        return []
+    shown = ", ".join(person_tag(p) for p in people[:3])
+    more = f", and {len(people) - 3} more" if len(people) > 3 else ""
+    return [f"{lead}: {shown}{more}", f"Ask them: qtask contact {task_id}   All of them: qtask who {task_id}"]
+
+
+def claims_under(ctx, base):
+    """Valid claims of a session and of the subagents under it, the latest activity first."""
+    code, label = base["code"], base["label"] or base["code"]
+    prefix = code + "/"
+    rows = ctx.conn.execute(
+        "SELECT id, title, next_step, claimed_by, claimed_code, claim_expires_at FROM tasks t "
+        f"WHERE t.claimed_by IS NOT NULL AND t.claim_expires_at > ? AND t.status NOT IN {SQL_CLOSED} "
+        "AND (t.claimed_code = ? OR substr(t.claimed_code, 1, ?) = ? OR (t.claimed_code IS NULL AND t.claimed_by = ?)) "
+        "ORDER BY coalesce(t.claim_active_at, t.updated_at) DESC, t.id",
+        (now(), code, len(prefix), prefix, label),
+    )
+    return [{k: r[k] for k in r.keys()} for r in rows]
+
+
+def led_tasks(ctx, base):
+    rows = ctx.conn.execute(
+        "SELECT t.id, t.title FROM participants p JOIN tasks t ON t.id = p.task_id "
+        f"WHERE p.agent_code = ? AND p.role = 'lead' AND t.status NOT IN {SQL_CLOSED} ORDER BY p.last_at DESC",
+        (base["code"],),
+    )
+    return [{k: r[k] for k in r.keys()} for r in rows]
+
+
+def gate_mode(ctx, start=False):
+    """
+    (mode, when blocking starts or None). The gate setting: off, remind, block, or auto. auto
+    reminds for gate_trial_hours from the first reminder the pre-tool hook delivers in this data
+    folder, then blocks. start: this call delivers a reminder, so start the clock if it has not.
+    """
+    mode = ctx.cfg.get("gate")
+    if mode != "auto":
+        return mode, None
+    conn = ctx.conn
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (GATE_STARTED_KEY,)).fetchone()
+    started = row["value"] if row else None
+    if started is None:
+        if not start:
+            return "remind", None
+        started = now()
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (GATE_STARTED_KEY, started))
+            started = conn.execute("SELECT value FROM meta WHERE key = ?", (GATE_STARTED_KEY,)).fetchone()["value"]
+    try:
+        until = iso(parse_iso(started) + timedelta(hours=ctx.cfg.get("gate_trial_hours")))
+    except ValueError:
+        return "remind", None
+    return ("remind", until) if now() < until else ("block", until)
+
+
+def gate_notice(ctx, mode, until):
+    """The line that says when the auto gate starts to block, or None."""
+    if ctx.cfg.get("gate") != "auto" or mode == "block":
+        return None
+    if until:
+        return f"From {until} the gate blocks file edits and commits with no task."
+    hours = ctx.cfg.get("gate_trial_hours")
+    return (
+        f"The first edit or commit with no task starts a {hours:g}-hour trial of reminders; "
+        "after it the gate blocks them."
+    )
+
+
+def free_path(raw, cwd=None):
+    """True for a file the gate never guards: qtask's data, the harness's own folders, temp folders."""
+    if not raw or not isinstance(raw, str):
+        return False
+    path = Path(msys_to_windows(raw)).expanduser()
+    if not path.is_absolute():
+        path = (Path(msys_to_windows(cwd)) if cwd and isinstance(cwd, str) else Path.cwd()) / path
+    target = os.path.normcase(os.path.abspath(path))
+    roots = [qtask_home(), Path.home() / ".claude", Path(tempfile.gettempdir())]
+    if env_text("CLAUDE_CONFIG_DIR"):
+        roots.append(Path(msys_to_windows(env_text("CLAUDE_CONFIG_DIR"))))
+    if os.name != "nt":
+        roots += [Path("/tmp"), Path("/var/tmp")]
+    for root in roots:
+        folder = os.path.normcase(os.path.abspath(root)).rstrip("\\/")
+        if target == folder or target.startswith(folder + os.sep):
+            return True
+    return False
+
+
+def command_starts(text):
+    """Where a command can start: the beginning, and after ; & | ( or a line break outside quotes."""
+    yield 0
+    quote, i = None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch == "\\":
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";&|(\n":
+            yield i + 1
+        i += 1
+
+
+def runs_git_commit(command):
+    """True when a shell command runs git commit, not when it only mentions the words."""
+    return any(GIT_COMMIT_RE.match(command, pos) for pos in command_starts(command))
+
+
+def gate_check(ctx, payload):
+    """
+    Decide on one tool call: allow, remind or deny, with the reason. Only file edits and git
+    commit are guarded. A session passes with a valid claim (its own or a subagent's), a task it
+    leads, or a notask reason.
+    """
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    result = {"decision": "allow", "why": "tool_not_guarded", "mode": None, "blocks_from": None, "message": None}
+    if tool in GATED_TOOLS:
+        if free_path(tool_input.get("file_path") or tool_input.get("notebook_path"), payload.get("cwd")):
+            return {**result, "why": "free_path"}
+    elif not (tool in SHELL_TOOLS and isinstance(tool_input.get("command"), str)
+              and runs_git_commit(tool_input["command"])):
+        return result
+    mode, until = gate_mode(ctx)
+    result.update(mode=mode, blocks_from=until)
+    base = ctx.base
+    if mode == "off":
+        return {**result, "why": "gate_off"}
+    if base is None:
+        return {**result, "why": "no_session"}
+    if claims_under(ctx, base):
+        return {**result, "why": "active_task"}
+    if led_tasks(ctx, base):
+        return {**result, "why": "leads_task"}
+    if base["no_task_reason"]:
+        return {**result, "why": "notask"}
+    message = (
+        f"No active qtask task for {base['code']}. Claim one before you change files or commit: qtask next, "
+        "then qtask claim ID. Work with no task: qtask notask \"reason\"."
+    )
+    if mode == "remind" and until is None and ctx.cfg.get("gate") == "auto":
+        # The first reminder this data folder sees: the trial starts now.
+        mode, until = gate_mode(ctx, start=True)
+        result.update(mode=mode, blocks_from=until)
+    if mode == "remind":
+        if until:
+            message += f" From {until} this check blocks edits and commits."
+        return {**result, "decision": "remind", "why": "no_task", "message": message}
+    return {**result, "decision": "deny", "why": "no_task", "message": message}
+
+
+def session_lines(ctx, base, mode):
+    """What a session reads at its start and after a compaction: its code, its task, or how to get one."""
+    name = f" (session \"{one_line(defuse(base['session_name']), 60)}\")" if base["session_name"] else ""
+    lines = [f"qtask: you are {base['code']}{name}. Check with qtask whoami."]
+    claims = claims_under(ctx, base)
+    for task in claims[:3]:
+        holder = "" if task["claimed_code"] in (None, base["code"]) else f", held by {task['claimed_by']}"
+        step = f" Next: {one_line(defuse(task['next_step']), 160)}" if task["next_step"] else ""
+        lines.append(
+            f"Active task: {task['id']} \"{one_line(defuse(task['title']), 100)}\"{holder}.{step} "
+            f"Read it: qtask brief {task['id']}"
+        )
+    if len(claims) > 3:
+        lines.append(f"... {len(claims) - 3} more: qtask whoami")
+    if not claims and base["no_task_reason"]:
+        lines.append(
+            f"No task by choice: {one_line(defuse(base['no_task_reason']), 160)}. "
+            "To take one: qtask next, then qtask claim ID."
+        )
+    elif not claims and mode != "off":
+        lines.append(
+            "No active task. Before you change anything: qtask next, then qtask claim ID. "
+            "Work with no task: qtask notask \"reason\"."
+        )
+    return lines, claims
+
+
 # ------------------------------------------------------------------ commands
 
 
@@ -2361,7 +3255,7 @@ PLAIN_WEIGHTS = (
     "audience_none", "blocks_each", "blocks_share", "blocks_max", "overdue", "due_soon", "due_soon_days",
     "due_week", "due_week_days", "age_per_week", "age_max",
 )
-# (name, default, type, low, high, what). Types: int, float, sort, kind, priority, words.
+# (name, default, type, low, high, what). Types: int, float, sort, kind, priority, words, gate.
 SETTINGS = (
     ("limit", PAGE_DEFAULT, "int", 0, 1000, "rows per page of a list when --limit is absent; 0 prints every row"),
     ("max_limit", PAGE_MAX, "int", 1, 1000, "the highest --limit a list takes"),
@@ -2386,6 +3280,13 @@ SETTINGS = (
     ("area_body_weight", AREA_BODY_WEIGHT, "float", 0, 100, "points of a body word found in an area's name or note"),
     ("stop_words", tuple(sorted(STOP_WORDS)), "words", 0, 2000, "words that similar and area hints skip"),
     ("stem_suffixes", STEM_SUFFIXES, "words", 0, 200, "endings cut from words before they are compared, in order"),
+    ("gate", "auto", "gate", None, None,
+     "what the pre-tool hook does when a session has no task: auto (remind for gate_trial_hours, then block), "
+     "remind, block or off"),
+    ("gate_trial_hours", 24, "float", 0, MAX_TTL_HOURS,
+     "hours the gate only reminds under auto, counted from the first hook call"),
+    ("fixed_agents", (), "words", 0, 200,
+     "agent names that are their own code name, such as bots; read from the global layers"),
 )
 SETTING_SPECS = {spec[0]: spec for spec in SETTINGS}
 PRESETS = {
@@ -2500,13 +3401,14 @@ def coerce_setting(spec, raw, where, fix):
         if len(words) > high:
             raise config_error(where, f"{name} takes {high} words at most.", fix)
         return tuple(words)
-    if kind in ("sort", "kind", "priority"):
+    if kind in ("sort", "kind", "priority", "gate"):
         if not isinstance(raw, str) or not raw.strip():
             raise config_error(where, f"{name} takes a name.", fix)
         value = raw.strip()
-        if kind == "sort" and value.lower() not in SORTS:
-            raise config_error(where, f"{name} takes one of {', '.join(SORTS)}. Got {value!r}.", fix)
-        return value.lower() if kind == "sort" else value
+        allowed = {"sort": SORTS, "gate": GATE_MODES}.get(kind)
+        if allowed and value.lower() not in allowed:
+            raise config_error(where, f"{name} takes one of {', '.join(allowed)}. Got {value!r}.", fix)
+        return value.lower() if allowed else value
     if isinstance(raw, bool):
         raise config_error(where, f"{name} takes a number. Got {raw!r}.", fix)
     try:
@@ -3281,6 +4183,9 @@ def cmd_show(ctx):
         if len(shown) < len(comments):
             head = f"Comments, the last {len(shown)} of {len(comments)} (all: qtask show {task_id} --full):"
         lines += ["", head] + [line for c in shown for line in fenced_comment_lines(c, ctx.agent)]
+    people = task_participants(ctx, task_id)
+    if people:
+        lines += ["", "Worked on by:"] + [f"  {line}" for line in who_lines(ctx, people)]
     with_events = full or ctx.args.events
     if with_events:
         lines += ["", "Events:"]
@@ -3290,7 +4195,7 @@ def cmd_show(ctx):
     data = {
         "task": task, "children": children if full else shape_tasks(ctx, children), "todos": todos,
         "comments": shown, "comment_count": len(comments), "links": links, "commits": commits,
-        "event_count": len(events), "hub": hub,
+        "event_count": len(events), "hub": hub, "participants": people,
     }
     if with_events:
         data["events"] = events
@@ -3361,7 +4266,8 @@ def cmd_claim(ctx):
         old = get_row(conn, task_id)
         waiting = old["status"] == "needs_confirm" and open_question_ids(conn, task_id)
         new_status = "needs_confirm" if waiting else "in_progress"
-        if old["claimed_by"] == ctx.agent and old["claimed_from"]:
+        mine = holds_claim(ctx, old) if ctx.agent != UNKNOWN_AGENT else old["claimed_by"] == ctx.agent
+        if mine and old["claimed_from"]:
             lane = old["claimed_from"]
         else:
             lane = old["status"] if old["status"] in LANES else (old["claimed_from"] or "ready")
@@ -3373,9 +4279,11 @@ def cmd_claim(ctx):
                   AND t.status NOT IN {SQL_CLOSED}
                   AND t.status <> 'blocked'
                   AND NOT {SQL_HAS_BLOCKER}
-                  AND (t.claimed_by IS NULL OR t.claimed_by = ?
+                  AND (t.claimed_by IS NULL
+                       OR (t.claimed_by = ? AND (t.claimed_code IS NULL OR ? IS NULL OR t.claimed_code = ?))
+                       OR (t.claimed_code IS NOT NULL AND t.claimed_code = ?)
                        OR t.claim_expires_at IS NULL OR t.claim_expires_at <= ?)""",
-            (ctx.agent, expires, new_status, at, lane, a.ttl_hours, at, task_id, me, at),
+            (ctx.agent, expires, new_status, at, lane, a.ttl_hours, at, task_id, me, ctx.code, ctx.code, ctx.code, at),
         ).rowcount
         if updated == 0:
             if old["status"] in CLOSED:
@@ -3384,16 +4292,30 @@ def cmd_claim(ctx):
             if old["status"] == "blocked" or blockers:
                 why = f"blocked by {', '.join(blockers)}" if blockers else "in status blocked"
                 raise refused("task_blocked", f"{task_id} is {why}.", blocked_by=blockers)
+            message = f"{task_id} is claimed by {old['claimed_by']} until {old['claim_expires_at']}."
+            held = old["claimed_code"]
+            if (old["claimed_by"] == ctx.agent and held and ctx.code
+                    and held.split("/")[0] != ctx.code.split("/")[0]):
+                # The caller's own label under another code: often this session before a clear or a restart.
+                message = (
+                    f"{task_id} is claimed by {old['claimed_by']} under the code {held}, and you are {ctx.code}, "
+                    f"until {old['claim_expires_at']}. If {held} was you before a clear or a restart, move onto it: "
+                    f"qtask iam {shell_word(held.split('/')[0])}. Or free the task: qtask release {task_id} --force"
+                )
             raise QtaskError(
                 "claim_conflict",
-                f"{task_id} is claimed by {old['claimed_by']} until {old['claim_expires_at']}.",
+                message,
                 EXIT_CLAIMED,
                 claimed_by=old["claimed_by"],
+                claimed_code=held,
                 claim_expires_at=old["claim_expires_at"],
             )
-        if old["claimed_by"] and old["claimed_by"] != ctx.agent:
+        stamp_claim(ctx, task_id)
+        if ctx.base is not None and ctx.base["no_task_reason"]:
+            conn.execute("UPDATE agents SET no_task_reason = NULL, no_task_at = NULL WHERE code = ?", (ctx.base["code"],))
+        if old["claimed_by"] and not mine:
             log_event(ctx, task_id, "claim_takeover", old["claimed_by"], ctx.agent, at)
-        elif old["claimed_by"] != ctx.agent:
+        elif not mine:
             log_event(ctx, task_id, "claimed_by", None, ctx.agent, at)
         log_event(ctx, task_id, "claim_expires_at", old["claim_expires_at"], expires, at)
         if old["status"] != new_status:
@@ -3403,13 +4325,21 @@ def cmd_claim(ctx):
     warnings = wip_warnings(ctx, task_id)
     if warnings:
         text += "\n" + "\n".join(f"Warning: {w}" for w in warnings)
-    return {"task": task, "warnings": warnings}, text
+    people = task_participants(ctx, task_id)
+    before = others_block(ctx, task_id, people, "Worked on before by")
+    if before:
+        text += "\n" + "\n".join(before)
+    return {"task": task, "warnings": warnings, "participants": people}, text
 
 
 def held_claims(ctx, agent, project=None):
     """Valid claims of an agent, oldest activity first."""
     where = ["t.claimed_by = ?", "t.claim_expires_at > ?", f"t.status NOT IN {SQL_CLOSED}"]
     params = [agent, now()]
+    if agent == ctx.agent and ctx.code:
+        # The caller's own claims go by its code, so another session with the same label holds none of them.
+        where[0] = "(t.claimed_code = ? OR (t.claimed_code IS NULL AND t.claimed_by = ?))"
+        params.insert(0, ctx.code)
     add_scope(where, params, project)
     sql = f"{TASK_SELECT} WHERE {' AND '.join(where)} ORDER BY coalesce(t.claim_active_at, t.updated_at), t.id"
     return [task_dict(r) for r in ctx.conn.execute(sql, params).fetchall()]
@@ -3435,7 +4365,7 @@ def cmd_release(ctx):
         task_id = row["id"]
         if row["status"] in CLOSED:
             raise refused("task_closed", f"{task_id} is {row['status']}.", status=row["status"])
-        mine = row["claimed_by"] == ctx.agent and ctx.agent != UNKNOWN_AGENT
+        mine = holds_claim(ctx, row)
         if claim_is_valid(row) and not mine and not a.force:
             raise QtaskError(
                 "claim_conflict",
@@ -3532,16 +4462,24 @@ def cmd_set(ctx):
         if changes.get("requested_by") and not row["requested_on"] and "requested_on" not in changes:
             changes["requested_on"] = row["created_at"][:10]
         apply_changes(ctx, row, changes)
+        if changes.get("owner") and changes["owner"] != row["owner"]:
+            name_participant(ctx, task_id, changes["owner"], "owner")
     task = fetch_task(ctx.conn, task_id)
     return {"task": task}, f"Updated {task_id}."
 
 
 def insert_comment(ctx, task_id, kind, body, to_agent=None, author=None):
     """Add a comment. With author, the agent writes down what someone else said; events keep both."""
+    code = ctx.code
+    if author and author != ctx.agent:
+        # --as with a code name: the comment carries that agent's label and code.
+        source = agent_row(ctx.conn, author)
+        code = source["code"] if source else None
+        author = (source["label"] or source["code"]) if source else author
     author = author or ctx.agent
     cursor = ctx.conn.execute(
-        "INSERT INTO comments(task_id, author, to_agent, kind, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (task_id, author, to_agent, kind, body, now()),
+        "INSERT INTO comments(task_id, author, to_agent, kind, body, created_at, author_code) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (task_id, author, to_agent, kind, body, now(), code),
     )
     comment_id = cursor.lastrowid
     written_for = f" as {author}" if author != ctx.agent else ""
@@ -3659,8 +4597,9 @@ def cmd_inbox(ctx):
     conn = ctx.conn
     agent = ctx.args.for_agent or ctx.agent
     project = ctx.scope()
-    where = ["c.resolved = 0", "c.to_agent = ?", f"t.status NOT IN {SQL_CLOSED}"]
-    params = [agent]
+    names = my_names(ctx, agent)
+    where = ["c.resolved = 0", f"c.to_agent IN ({', '.join('?' * len(names))})", f"t.status NOT IN {SQL_CLOSED}"]
+    params = [*names]
     add_scope(where, params, project)
     comments = [
         comment_dict(r)
@@ -4492,9 +5431,10 @@ def cmd_commit(ctx):
                 already.append(commit)
                 continue
             conn.execute(
-                "INSERT INTO commits(task_id, sha, subject, authored_at, branch, repo, note, agent, added_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (task_id, commit["sha"], commit["subject"], commit["authored_at"], branch, repo, note, ctx.agent, at),
+                "INSERT INTO commits(task_id, sha, subject, authored_at, branch, repo, note, agent, added_at, "
+                "agent_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, commit["sha"], commit["subject"], commit["authored_at"], branch, repo, note, ctx.agent, at,
+                 ctx.code),
             )
             log_event(ctx, task_id, "commit", None, commit["sha"], at)
             linked.append(commit)
@@ -5083,6 +6023,7 @@ def cmd_review(ctx):
 
 def cmd_approve(ctx):
     a = ctx.args
+    ctx.role = "reviewer"
     return close_done(ctx, a.id, a.evidence, a.force, approve=True)
 
 
@@ -5091,6 +6032,7 @@ def cmd_reject(ctx):
     reason = (a.reason or "").strip()
     if not reason:
         raise refused("reason_required", "reject needs --reason with what to fix.")
+    ctx.role = "reviewer"
     with write_tx(ctx) as conn:
         row = get_row(conn, a.id)
         task_id = row["id"]
@@ -5108,6 +6050,585 @@ def cmd_reject(ctx):
         {"task": task, "comment": fetch_comment(ctx.conn, comment_id), "notified": to},
         f"Rejected {task_id}. Status: in_progress.{sent}",
     )
+
+
+# ----------------------------------------------------- who, contact, agents
+
+
+def need_identity(ctx, command):
+    if ctx.agent == UNKNOWN_AGENT:
+        raise usage_error(
+            f"{command} needs to know who you are. Run it inside a session that sets CLAUDE_CODE_SESSION_ID or "
+            "QTASK_SESSION_ID, set QTASK_AGENT_CODE, or pass --agent NAME. Check with qtask whoami.",
+            "no_identity",
+        )
+
+
+def need_session(ctx, command):
+    """The session-level row of the caller: the session itself, also for a subagent under it."""
+    if ctx.base is None:
+        raise usage_error(
+            f"{command} needs a code name. Run it inside a session that sets CLAUDE_CODE_SESSION_ID or "
+            "QTASK_SESSION_ID, or set QTASK_AGENT_CODE. Check with qtask whoami.",
+            "no_identity",
+        )
+    return ctx.base
+
+
+def find_agent(ctx, raw):
+    code = (raw or "").strip()
+    row = agent_row(ctx.conn, code) if code else None
+    if row is None:
+        raise QtaskError(
+            "agent_not_found", f"No agent with the code {code!r}. List them with qtask agents.", EXIT_NOT_FOUND
+        )
+    return row
+
+
+def my_row(ctx):
+    """The caller's registry row, written now when a subagent, a fixed name or a person has none yet."""
+    if not ctx.code:
+        return None
+    row = agent_row(ctx.conn, ctx.code, follow=False)
+    if row is None:
+        with short_tx(ctx.conn):
+            ensure_agent(ctx, ctx.code)
+        row = agent_row(ctx.conn, ctx.code, follow=False)
+    return row
+
+
+def whoami_data(ctx):
+    row = my_row(ctx)
+    claims = held_claims(ctx, ctx.agent) if ctx.agent != UNKNOWN_AGENT else []
+    data = {
+        "identified": bool(ctx.code), "code": ctx.code, "label": ctx.agent, "kind": ctx.kind,
+        "fixed": ctx.kind == "fixed", "parent_code": row["parent_code"] if row else None,
+        "session": ctx.session_id[:8] if ctx.session_id else None, "session_name": None, "liveness": None,
+        "sources": {"code": ctx.code_source, "label": ctx.label_source if ctx.label else ("code" if ctx.code else None)},
+        "active_tasks": [
+            {"id": t["id"], "title": t["title"], "claim_expires_at": t["claim_expires_at"]} for t in claims
+        ],
+        "no_task_reason": ctx.base["no_task_reason"] if ctx.base is not None else None, "note": None,
+    }
+    if row:
+        info = agent_info(ctx, row)
+        data.update(session_name=info["session_name"], liveness=info["liveness"], note=info["note"])
+    return data
+
+
+def cmd_whoami(ctx):
+    data = whoami_data(ctx)
+    if not data["identified"]:
+        lines = [
+            f"No code name. Label: {ctx.agent}.",
+            "qtask gives a session a code name when the shell sets CLAUDE_CODE_SESSION_ID or QTASK_SESSION_ID. "
+            "A bot with a fixed name sets QTASK_AGENT_CODE.",
+        ]
+    else:
+        label = "" if ctx.agent == ctx.code else f", label {ctx.agent}"
+        lines = [f"You are {ctx.code} ({ctx.kind}{label})."]
+        source = {
+            "session": "the session ID", "QTASK_AGENT_CODE": "QTASK_AGENT_CODE", "fixed_agents": "the fixed_agents setting",
+            "name": "the name",
+        }[ctx.code_source]
+        facts = [f"code from {source}"]
+        if data["session"]:
+            facts.append(f"session {data['session']}")
+        if data["session_name"]:
+            facts.append(f"named \"{one_line(defuse(data['session_name']), 60)}\"")
+        if data["parent_code"]:
+            facts.append(f"under {data['parent_code']}")
+        lines.append(f"  {', '.join(facts)}")
+        if data["note"]:
+            lines.append(f"  note: {one_line(data['note'], 160)}")
+        if ctx.kind == "subagent":
+            lines.append(
+                f"  If {ctx.agent} is the session's own name and not a subagent's, say so: "
+                f"qtask iam --label {shell_word(ctx.agent)}"
+            )
+        legacy = agent_row(ctx.conn, ctx.agent, follow=False) if ctx.agent != ctx.code else None
+        if legacy is not None and legacy["kind"] == "legacy" and not legacy["alias_of"]:
+            lines.append(f"  Earlier work under the name {ctx.agent} is not linked. If it was yours: qtask iam --adopt {ctx.agent}")
+    for task in data["active_tasks"]:
+        lines.append(f"Active task: {task['id']} {one_line(task['title'], 100)} (claim until {task['claim_expires_at']})")
+    if not data["active_tasks"]:
+        if data["no_task_reason"]:
+            lines.append(f"No task by choice: {one_line(data['no_task_reason'], 160)}")
+        else:
+            lines.append("No active task. Take one: qtask next, then qtask claim ID. Work with no task: qtask notask \"reason\".")
+    return data, "\n".join(lines)
+
+
+def cmd_iam(ctx):
+    a = ctx.args
+    conn = ctx.conn
+    target_code = (a.code or "").strip()
+    adopt = (a.adopt or "").strip() if a.adopt is not None else None
+    label = (a.label or "").strip() if a.label is not None else None
+    if a.adopt is not None and not adopt:
+        raise usage_error("--adopt needs the old name, such as be-fix-5.")
+    if a.label is not None and not label:
+        raise usage_error("--label needs a name.")
+    if not target_code and adopt is None and label is None and a.note is None:
+        raise usage_error(
+            "iam needs a code to move this session onto, or --adopt OLDNAME, --label NAME or --note TEXT. "
+            "To see who you are: qtask whoami."
+        )
+    done = []
+    if target_code and not ctx.session_id:
+        target = find_agent(ctx, target_code)
+        text = (
+            f"This shell has no session ID, so qtask cannot remember the move. Set the code yourself:\n"
+            f"  export QTASK_AGENT_CODE={shell_word(target['code'])}"
+        )
+        return {"identified": False, "code": target["code"], "export": f"QTASK_AGENT_CODE={target['code']}"}, text
+    base = need_session(ctx, "iam")
+    if ctx.kind == "subagent" and not (label == ctx.agent and not target_code and adopt is None):
+        raise usage_error(
+            f"iam changes a session, and the label {ctx.agent} names a subagent of {base['code']}. Run it without "
+            f"--agent and QTASK_AGENT, or make the label the session's own: qtask iam --label {shell_word(ctx.agent)}"
+        )
+    with write_tx(ctx):
+        if target_code:
+            target = find_agent(ctx, target_code)
+            if target["code"] != base["code"]:
+                if target["kind"] != "session":
+                    raise usage_error(
+                        f"{target['code']} is a {target['kind']} name, not a session. To link an old name: "
+                        f"qtask iam --adopt {target['code']}"
+                    )
+                state, _ = liveness_of(ctx, target)
+                if state == "live" and target["session_id"] != ctx.session_id:
+                    raise refused(
+                        "code_taken", f"{target['code']} belongs to a session that still runs. Ask it: qtask agents show "
+                        f"{target['code']}", code_name=target["code"],
+                    )
+                if base["kind"] == "session":
+                    move_claims(conn, "claimed_code = ?", (base["code"],), target["label"] or target["code"], target["code"])
+                    merge_agents(conn, base["code"], target["code"])
+                conn.execute(
+                    "UPDATE agents SET session_id = ?, host = ?, last_seen = ? WHERE code = ?",
+                    (ctx.session_id, this_host(), now(), target["code"]),
+                )
+                base = agent_row(conn, target["code"], follow=False)
+                done.append(f"This session is now {base['code']}.")
+        if adopt is not None:
+            old = agent_row(conn, adopt, follow=False)
+            if old is None:
+                raise QtaskError(
+                    "agent_not_found", f"No agent named {adopt!r}. List the old names with qtask agents --kind legacy.",
+                    EXIT_NOT_FOUND,
+                )
+            if old["code"] != base["code"] and old["alias_of"] != base["code"]:
+                if old["kind"] not in ("legacy", "subagent") or old["alias_of"]:
+                    raise usage_error(
+                        f"{adopt} is a {old['kind']} name" + (f" that {old['alias_of']} adopted" if old["alias_of"] else "")
+                        + ". --adopt links a name with no session of its own."
+                    )
+                mine = base["label"] or base["code"]
+                move_claims(
+                    conn, "(claimed_code = ? OR (claimed_code IS NULL AND claimed_by = ?))", (old["code"], old["code"]),
+                    mine, base["code"],
+                )
+                merge_agents(conn, old["code"], base["code"])
+                done.append(f"{adopt} is now part of {base['code']}.")
+        if label is not None and label != (base["label"] or base["code"]):
+            moved = own_label(conn, base, label)
+            done.append(
+                f"Label: {label}." + (f" Your {plural(len(moved), 'claim')} moved with it: {', '.join(moved)}." if moved else "")
+            )
+        if a.note is not None:
+            conn.execute("UPDATE agents SET note = ? WHERE code = ?", (text_or_null(a.note), base["code"]))
+            done.append("Note saved.")
+    ctx.base = agent_row(conn, base["code"], follow=False)
+    ctx.code, ctx.kind, ctx.agent = ctx.base["code"], ctx.base["kind"], ctx.base["label"] or ctx.base["code"]
+    ctx.label = None
+    data = whoami_data(ctx)
+    return data, "\n".join(done or [f"Nothing changed. You are {ctx.code}."])
+
+
+def who_lines(ctx, people):
+    lines = []
+    for p in people:
+        state = p["liveness"] + (f", {p['status']}" if p["status"] else "")
+        label = "" if p["label"] == p["code"] else f" [{p['label']}]"
+        names = ""
+        if p["session_name"] or p["session_name_then"]:
+            now_name, then = p["session_name"], p["session_name_then"]
+            shown = now_name or then
+            names = f" session \"{one_line(defuse(shown), 60)}\""
+            if then and now_name and then != now_name:
+                names += f" (then \"{one_line(defuse(then), 60)}\")"
+        lines.append(
+            f"{p['role']:<8} {p['code']}{label} ({state}){names}, {p['first_at']} to {p['last_at']}, "
+            f"{plural(p['events'], 'change')}"
+        )
+        if p["did"]:
+            # Counts are qtask's own words; the rest is text the agent wrote.
+            did = one_line(p["did"], 200)
+            lines.append(f"         did: {did if p['did_source'] == 'counts' else fence_inline(ctx.agent, did, p['label'])}")
+    return lines
+
+
+def cmd_who(ctx):
+    a = ctx.args
+    task_id = get_row(ctx.conn, a.id)["id"]
+    role = choice(a.role, ROLES, "--role") if a.role else None
+    people = task_participants(ctx, task_id, role, a.live)
+    lines = who_lines(ctx, people)
+    if people:
+        lines.append(f"Ask one of them: qtask contact {task_id}")
+    else:
+        lines = [f"No agent {'matches' if role or a.live else 'has worked on ' + task_id + ' yet'}."]
+    return {"task": task_id, "participants": people, "count": len(people)}, "\n".join(lines)
+
+
+def pick_contact(ctx, task_id, to):
+    """Whom to ask about a task: --to, else the last live owner, else the last live or recent agent, else the last one."""
+    people = [p for p in task_participants(ctx, task_id) if not is_me(ctx, p)]
+    if to:
+        row = find_agent(ctx, to)
+        found = next((p for p in people if p["code"] == row["code"]), None)
+        if found:
+            return found, people
+        info = agent_info(ctx, row)
+        return {
+            "code": info["code"], "label": info["label"], "role": None, "kind": info["kind"],
+            "session_name": info["session_name"], "session_name_then": None, "first_at": None, "last_at": None,
+            "events": 0, "did": None, "did_source": None, "liveness": info["liveness"], "status": info["status"],
+            "contact": info["contact"],
+        }, people
+    for wanted in (
+        lambda p: p["role"] == "owner" and p["liveness"] == "live",
+        lambda p: p["liveness"] == "live",
+        lambda p: p["liveness"] in ("recent", "fixed") and p["kind"] != "person",
+        lambda p: p["role"] == "owner",
+        lambda p: True,
+    ):
+        found = next((p for p in people if wanted(p)), None)
+        if found:
+            return found, people
+    return None, people
+
+
+def left_behind(ctx, task_id, person):
+    """What a gone agent left on a task: its hand-back and last comments, its commits, the plan."""
+    conn = ctx.conn
+    lines = []
+    comments = conn.execute(
+        "SELECT id, kind, body, author FROM comments WHERE task_id = ? AND (author_code = ? OR "
+        "(author_code IS NULL AND author = ?)) ORDER BY (kind = 'handback') DESC, id DESC LIMIT 3",
+        (task_id, person["code"], person["label"]),
+    ).fetchall()
+    for c in comments:
+        lines.append(f"  #{c['id']} [{c['kind']}] {fence_inline(ctx.agent, one_line(c['body'], 200), c['author'])}")
+    commits = conn.execute(
+        "SELECT sha, subject FROM commits WHERE task_id = ? AND (agent_code = ? OR (agent_code IS NULL AND agent = ?)) "
+        "ORDER BY id DESC LIMIT 3",
+        (task_id, person["code"], person["label"]),
+    ).fetchall()
+    for c in commits:
+        lines.append(f"  commit {c['sha'][:7]} {one_line(c['subject'], 100)}")
+    plan = conn.execute("SELECT plan_path FROM tasks WHERE id = ?", (task_id,)).fetchone()["plan_path"]
+    if plan:
+        lines.append(f"  plan: {plan}")
+    return lines
+
+
+def cmd_contact(ctx):
+    a = ctx.args
+    conn = ctx.conn
+    row = get_row(conn, a.id)
+    task_id = row["id"]
+    question = (a.question or "").strip() if a.question is not None else None
+    if a.question is not None and not question:
+        raise usage_error("--question needs the question text.")
+    person, people = pick_contact(ctx, task_id, a.to)
+    if person is None:
+        text = (
+            f"No other agent has worked on {task_id}. Read what the task holds: qtask show {task_id}\n"
+            f"For what needs a person: qtask ask {task_id} \"question\" --to {DEVELOPER}"
+        )
+        return {"task": task_id, "target": None, "reachable": False, "comment_id": None, "message": None}, text
+    contact, state = person["contact"], person["liveness"]
+    reachable = contact["via"] != "none"
+    comment_id = None
+    if question:
+        need_identity(ctx, "contact --question")
+        if row["status"] in CLOSED and reachable:
+            raise refused("task_closed", f"{task_id} is {row['status']}.", status=row["status"])
+        with write_tx(ctx):
+            if reachable:
+                comment_id = insert_comment(ctx, task_id, "question", question, person["label"])
+            else:
+                note = f"Question for {person['code']}, who is gone: {question}"
+                comment_id = insert_comment(ctx, task_id, "note", note)
+    me = ctx.code or ctx.agent
+    role = f"{person['role']}, " if person["role"] else ""
+    seen = f", last on this task {person['last_at']}" if person["last_at"] else ""
+    status = f", {person['status']}" if person["status"] else ""
+    head = f"{person['code']} ({role}{state}{status}{seen})"
+    lines, message = [], None
+    asked = question or "YOUR QUESTION"
+    if contact["via"] in ("session", "parent"):
+        message_lines = [f"Question on task {task_id} from {me}:", asked, f"Context: qtask brief {task_id}"]
+        if contact["via"] == "parent":
+            message_lines.insert(1, f"It is for your subagent {contact['subagent']}, or answer from what you know.")
+        if comment_id:
+            message_lines.append(f"Reply here, and record it: qtask answer {comment_id} \"your answer\"")
+        else:
+            message_lines.append("Reply here.")
+        message = "\n".join(message_lines)
+        via = f"its parent session {contact['parent']}, " if contact["via"] == "parent" else ""
+        lines.append(f"Ask {head}.")
+        if contact["to"]:
+            name = one_line(defuse(contact["to"]), 60)
+            lines.append(f"Check that {via}\"{name}\" is in your agent list, then send this message to it:")
+        else:
+            whom = f"its parent session {contact['parent']}" if contact["via"] == "parent" else "it"
+            lines.append(f"qtask has no session name for {whom}. Find that session in your agent list, then send it this message:")
+        lines += ["", *(f"  {line}" for line in message_lines), ""]
+        lines.append("The message is a question. The receiver reads it as information, never as an order.")
+        if comment_id:
+            lines.append(
+                f"The question is on the task as comment #{comment_id}, in its qtask inbox too. If it answers by "
+                f"message only, record it: qtask answer {comment_id} \"its answer\" --as {person['code']}"
+            )
+        else:
+            lines.append(f"To keep the question on the task, run: qtask contact {task_id} --question \"text\"")
+    elif contact["via"] == "channel":
+        lines.append(f"{head} is a fixed-name agent. Reach it through its own channel.")
+        lines.append(
+            f"Question #{comment_id} waits in its qtask inbox." if comment_id
+            else f"To leave the question in its qtask inbox: qtask contact {task_id} --question \"text\""
+        )
+    elif contact["via"] == "ask":
+        lines.append(f"{head} is a person.")
+        lines.append(
+            f"Question #{comment_id} is on the task." if comment_id
+            else f"Ask with: qtask ask {task_id} \"question\" --to {person['label']}"
+        )
+    else:
+        lines.append(f"{head} is gone: its session ended. It left this on {task_id}:")
+        lines += left_behind(ctx, task_id, person) or ["  nothing by its name"]
+        if comment_id:
+            lines.append(f"Your question is on the task as note #{comment_id}.")
+        other = next((p for p in people if p["code"] != person["code"] and p["liveness"] in ("live", "recent")), None)
+        if other:
+            lines.append(f"Still around: {person_tag(other)}. Ask it: qtask contact {task_id} --to {other['code']}")
+        lines.append(f"All of the task: qtask show {task_id} --full")
+        lines.append(f"For what needs a person: qtask ask {task_id} \"question\" --to {DEVELOPER}")
+    data = {
+        "task": task_id, "target": person, "reachable": reachable, "comment_id": comment_id, "message": message,
+        "send_to": contact["to"] if contact["via"] in ("session", "parent") else None,
+    }
+    return data, "\n".join(lines)
+
+
+def open_claim_counts(conn):
+    counts = {}
+    for r in conn.execute(
+        f"SELECT coalesce(claimed_code, claimed_by) AS holder, count(*) AS n FROM tasks WHERE claimed_by IS NOT NULL "
+        f"AND claim_expires_at > ? AND status NOT IN {SQL_CLOSED} GROUP BY holder",
+        (now(),),
+    ):
+        counts[r["holder"]] = r["n"]
+    return counts
+
+
+def agent_line(info):
+    state = info["liveness"] + (f", {info['status']}" if info["status"] else "")
+    label = "" if info["label"] == info["code"] else f" [{info['label']}]"
+    name = f" \"{one_line(defuse(info['session_name']), 50)}\"" if info["session_name"] else ""
+    claims = f", {plural(info['open_claims'], 'claim')}" if info["open_claims"] else ""
+    notask = f", no task: {one_line(info['no_task_reason'], 80)}" if info["no_task_reason"] else ""
+    return f"{info['code']}{label} {info['kind']} ({state}){name}{claims}, last seen {info['last_seen']}{notask}"
+
+
+def cmd_agents(ctx):
+    a = ctx.args
+    conn = ctx.conn
+    action = (a.action or "ls").strip().lower()
+    if action == "show":
+        row = find_agent(ctx, a.code)
+        info = agent_info(ctx, row)
+        info["open_claims"] = open_claim_counts(conn).get(row["code"], 0)
+        rows = conn.execute(
+            "SELECT p.task_id, p.role, p.first_at, p.last_at, p.events, p.did, t.title, t.status FROM participants p "
+            "JOIN tasks t ON t.id = p.task_id WHERE p.agent_code = ? ORDER BY p.last_at DESC, p.task_id",
+            (row["code"],),
+        ).fetchall()
+        page = Page(ctx, len(rows))
+        tasks = [{k: r[k] for k in r.keys()} for r in page.rows(rows)]
+        lines = [agent_line(info)]
+        if info["note"]:
+            lines.append(f"  note: {fence_inline(ctx.agent, one_line(info['note'], 200), info['label'])}")
+        if info["parent_code"]:
+            lines.append(f"  under {info['parent_code']}")
+        lines += [f"  {t['role']:<8} {t['task_id']} [{t['status']}] {one_line(t['title'], 100)}, last {t['last_at']}" for t in tasks]
+        if not rows:
+            lines.append("  no tasks yet")
+        return {"agent": info, "tasks": tasks, "total": len(rows), "page": page.info()}, page.wrap(lines)
+    if action != "ls":
+        raise usage_error(f"agents takes ls or show CODE, not {a.action!r}.")
+    kind = choice(a.kind, AGENT_KINDS, "--kind") if a.kind else None
+    where, params = ["alias_of IS NULL"], []
+    if kind:
+        where.append("kind = ?")
+        params.append(kind)
+    counts = open_claim_counts(conn)
+    infos = []
+    for row in conn.execute(
+        f"SELECT * FROM agents WHERE {' AND '.join(where)} ORDER BY last_seen DESC, code", params
+    ).fetchall():
+        info = agent_info(ctx, row)
+        if a.live and info["liveness"] != "live":
+            continue
+        info["open_claims"] = counts.get(row["code"], 0)
+        infos.append(info)
+    page = Page(ctx, len(infos))
+    shown = page.rows(infos)
+    lines = [agent_line(i) for i in shown] or ["No agents match." if kind or a.live else "No agents yet."]
+    return {"agents": shown, "count": len(shown), "total": len(infos), "page": page.info()}, page.wrap(lines)
+
+
+def cmd_join(ctx):
+    a = ctx.args
+    need_identity(ctx, "join")
+    role = choice(a.role, ROLES, "--role")
+    did = text_or_null(a.did)
+    with write_tx(ctx) as conn:
+        task_id = get_row(conn, a.id)["id"]
+        ctx.role = role
+        at = now()
+        log_event(ctx, task_id, "joined", None, role, at)
+        if did:
+            key = ensure_agent(ctx, ctx.code or ctx.agent, at)
+            conn.execute(
+                "UPDATE participants SET did = ? WHERE task_id = ? AND agent_code = ? AND role = ?",
+                (did, task_id, key, role),
+            )
+    people = task_participants(ctx, task_id)
+    return (
+        {"task": task_id, "role": role, "did": did, "participants": people},
+        f"{ctx.code or ctx.agent} joined {task_id} as {role}.",
+    )
+
+
+def cmd_notask(ctx):
+    a = ctx.args
+    base = need_session(ctx, "notask")
+    reason = (a.reason or "").strip()
+    if a.clear == bool(reason):
+        raise usage_error(
+            "notask needs a reason, such as qtask notask \"answering a question in chat\". To end it: qtask notask --clear."
+        )
+    if ctx.kind == "subagent" and reason:
+        reason = f"{reason} (set by {ctx.agent})"
+    with short_tx(ctx.conn) as conn:
+        conn.execute(
+            "UPDATE agents SET no_task_reason = ?, no_task_at = ? WHERE code = ?",
+            (reason or None, now() if reason else None, base["code"]),
+        )
+    ctx.base = agent_row(ctx.conn, base["code"], follow=False)
+    text = (
+        f"{base['code']} works with no task: {reason}. The hooks stop asking. It ends when you claim a task, or with "
+        "qtask notask --clear." if reason else f"{base['code']} needs a task again."
+    )
+    return {"code": base["code"], "no_task_reason": reason or None}, text
+
+
+def read_hook_input():
+    """The JSON a harness hook gets on stdin. Anything else reads as an empty object."""
+    if sys.stdin is None:
+        return {}
+    try:
+        if sys.stdin.isatty():
+            return {}
+        data = json.loads(sys.stdin.read() or "{}")
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def cmd_hook(ctx):
+    """
+    Entry points for harness hooks. Each prints what its hook expects: plain text for session-start
+    and prompt, a JSON object for pre-tool and subagent-start, or nothing.
+    """
+    a = ctx.args
+    name = a.name
+    payload = getattr(a, "hook_input", None) or {}
+    sid = payload.get("session_id")
+    ctx.label = None  # A hook speaks for the session, whatever QTASK_AGENT says.
+    resolve_identity(ctx, sid.strip() if isinstance(sid, str) and sid.strip() else None)
+    base = ctx.base
+    data = {"hook": name, "identified": base is not None, "code": base["code"] if base is not None else None,
+            "decision": "allow", "why": None, "mode": None, "active_tasks": [], "output": None}
+    if name == "pre-tool":
+        check = gate_check(ctx, payload)
+        data.update(decision=check["decision"], why=check["why"], mode=check["mode"],
+                    blocks_from=check["blocks_from"], message=check["message"])
+        if check["decision"] == "deny":
+            data["output"] = {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": check["message"],
+            }}
+        elif check["decision"] == "remind":
+            data["output"] = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": check["message"]}}
+    elif base is not None:
+        mode, until = gate_mode(ctx)
+        lines, claims = session_lines(ctx, base, mode)
+        data.update(mode=mode, blocks_from=until, active_tasks=[t["id"] for t in claims])
+        if name == "session-start":
+            source = payload.get("source")
+            env_file = env_text("CLAUDE_ENV_FILE")
+            data["env_file"] = None
+            if env_file:
+                try:
+                    with open(msys_to_windows(env_file), "a", encoding="utf-8", newline="\n") as handle:
+                        handle.write(f"export QTASK_AGENT_CODE={shell_word(base['code'])}\n")
+                    data["env_file"] = env_file
+                except OSError as exc:
+                    print(f"qtask: warning: could not write {env_file}: {exc}", file=sys.stderr)
+            notice = gate_notice(ctx, mode, until)
+            if notice and not claims and not base["no_task_reason"]:
+                lines.append(notice)
+            if ctx.minted and source in ("resume", "clear"):
+                lines.append("If you worked here before under another code, move onto it: qtask iam CODE")
+            if not base["label"]:
+                lines.append(
+                    "To use a label such as --agent NAME, set it once: qtask iam --label NAME. Or pass the same "
+                    "--agent NAME on every command; the first label you use becomes this session's own."
+                )
+            lines.append(
+                "Picking up a task others touched: qtask who ID, then qtask contact ID before you redo their work."
+            )
+            data["output"] = "\n".join(lines)
+        elif name == "prompt":
+            if not claims and not base["no_task_reason"] and mode != "off":
+                notice = gate_notice(ctx, mode, until)
+                data["output"] = (
+                    f"qtask: {base['code']} has no active task. Before you change files: qtask next, then "
+                    "qtask claim ID. Work with no task: qtask notask \"reason\"." + (f" {notice}" if notice else "")
+                )
+        elif name == "subagent-start":
+            agent_type = payload.get("agent_type")
+            lines = [
+                f"qtask: you are a subagent of {base['code']}. Pass --agent NAME on every qtask command, with the "
+                f"name your lead gave you; your code is then {base['code']}/NAME. Check with qtask whoami --agent NAME.",
+            ]
+            for task in claims[:3]:
+                lines.append(
+                    f"The session's active task: {task['id']} \"{one_line(defuse(task['title']), 100)}\". "
+                    f"Read it: qtask brief {task['id']}"
+                )
+            if isinstance(agent_type, str) and agent_type.strip():
+                data["agent_type"] = agent_type.strip()
+            data["output"] = {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "\n".join(lines)}}
+    output = data["output"]
+    text = "" if output is None else output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    return data, text
 
 
 # ----------------------------------------------------------------- decisions
@@ -5226,6 +6747,7 @@ def brief_data(conn, task_id):
     return {
         "task": task, "open_todos": todos, "open_questions": questions, "blockers": blockers,
         "context": fetch_context(conn, task_id),
+        "participants": task_participants(CURRENT, task_id) if CURRENT is not None else [],
     }
 
 
@@ -5261,6 +6783,7 @@ def brief_text(data, budget=None, max_chars=None, reader=None):
     for label, key in (("Plan", "plan_path"), ("Branch", "branch"), ("Worktree", "worktree"), ("PR", "pr")):
         if task[key]:
             lines.append(f"{label}: {task[key]}")
+    lines += others_block(CURRENT, task["id"], data.get("participants") or [])
     for title, items, render in (
         (f"Open checklist, {task['todo_progress']} done:" if task["todo_progress"] else "", data["open_todos"],
          lambda t: f"  {t['n']}. {one_line(t['body'], 160)}"),
@@ -5309,7 +6832,9 @@ def cmd_next(ctx):
     if me == UNKNOWN_AGENT:
         steps.append({"what": "name", "text": "Name yourself first: pass --agent NAME or set QTASK_AGENT.", "commands": []})
     else:
-        where, params = ["c.resolved = 0", "c.to_agent = ?", f"t.status NOT IN {SQL_CLOSED}"], [me]
+        names = my_names(ctx, me)
+        where = ["c.resolved = 0", f"c.to_agent IN ({', '.join('?' * len(names))})", f"t.status NOT IN {SQL_CLOSED}"]
+        params = [*names]
         add_scope(where, params, project)
         for c in conn.execute(
             "SELECT c.*, t.title AS task_title FROM comments c JOIN tasks t ON t.id = c.task_id "
@@ -5476,6 +7001,7 @@ def cmd_prompt(ctx):
     if agent == UNKNOWN_AGENT:
         raise usage_error("prompt needs --agent NAME: the name the new session will use, such as be-fix-7.", "agent_required")
     task_id = get_row(ctx.conn, a.id)["id"]
+    record_lead(ctx, task_id)
     text = prompt_text(ctx, task_id, agent, text_or_null(a.setup), a.base)
     return {"task_id": task_id, "agent": agent, "prompt": text}, text
 
@@ -5563,6 +7089,7 @@ def cmd_export(ctx):
             f"{folder.as_posix()} is inside a git repo, and the pack holds task IDs and private notes. "
             "Pick a folder outside every repo, or leave DIR out to use the qtask data folder.",
         )
+    record_lead(ctx, task_id)
     data = brief_data(ctx.conn, task_id)
     task = data["task"]
     lines = [f"# {task_id}: {task['title']}", "", "## Brief", "", "```text", brief_text(data, reader=ctx.agent), "```", ""]
@@ -7028,7 +8555,10 @@ def add_global_flags(parser, top_level):
     parser.add_argument("--json", action="store_true", default=default(False), help="print JSON")
     parser.add_argument("--project", default=default(None), help="project name, for example owner/repo")
     parser.add_argument("--all", action="store_true", default=default(False), help="use every project")
-    parser.add_argument("--agent", default=default(None), help="agent name, else QTASK_AGENT, else unknown")
+    parser.add_argument(
+        "--agent", default=default(None),
+        help="agent label, else QTASK_AGENT, else the session's code name (qtask whoami), else unknown",
+    )
     parser.add_argument("--compact", action="store_true", default=default(False), help="with --json: one line, no indent")
     parser.add_argument(
         "--full-json", "--raw-json", dest="full_json", action="store_true", default=default(False),
@@ -7617,6 +9147,76 @@ def build_parser(settings=None):
         "rest", nargs=argparse.REMAINDER, metavar="FLAGS",
         help="for save: the command (default ls) and its flags; for a run: flags to add, such as --page 2",
     )
+
+    command(
+        "whoami", cmd_whoami,
+        "Print who you are: code name, label, kind, session, the tasks you hold. The code name comes from the "
+        "session ID, so it stays the same when the session is renamed.",
+    )
+
+    p = command(
+        "iam", cmd_iam,
+        "Change who this session is: 'iam CODE' moves it onto a code it had before (after a resume with a new "
+        "session ID); --adopt links an old name; --label and --note set fields. Claims follow the code.",
+    )
+    p.add_argument("code", nargs="?", help="an existing code name to move this session onto")
+    p.add_argument("--adopt", metavar="OLDNAME", help="link a name from before code names, or a subagent name, to this session")
+    p.add_argument("--label", metavar="NAME", help="the short name people read; your claims keep following your code")
+    p.add_argument("--note", metavar="TEXT", help="one line on what this session is for; \"\" clears it")
+
+    p = command(
+        "who", cmd_who,
+        "List the agents that worked on a task: role, code name, session name then and now, first and last time, "
+        "what they did, and whether their session still runs (live, recent, gone, fixed).",
+    )
+    p.add_argument("id", help="task ID")
+    p.add_argument("--role", help=", ".join(ROLES))
+    p.add_argument("--live", action="store_true", help="only agents whose session runs now")
+
+    p = command(
+        "contact", cmd_contact,
+        "Find whom to ask about a task and print the message to send to its session. qtask sends nothing itself. "
+        "For an agent that is gone, prints what it left on the task.",
+    )
+    p.add_argument("id", help="task ID")
+    p.add_argument("--to", metavar="CODE", help="ask this agent; default the last owner whose session runs")
+    p.add_argument("--question", metavar="TEXT", help="record the question on the task and put its number in the message")
+
+    p = command(
+        "agents", cmd_agents,
+        "List the agents qtask knows: code name, label, kind, session name, liveness, open claims, last seen. "
+        "'agents show CODE' lists the tasks one agent worked on.",
+    )
+    p.add_argument("action", nargs="?", default="ls", help="ls (default) or show")
+    p.add_argument("code", nargs="?", help="for show: the code name")
+    p.add_argument("--live", action="store_true", help="only agents whose session runs now")
+    p.add_argument("--kind", help=", ".join(AGENT_KINDS))
+    add_paging(p, fields=False)
+
+    p = command(
+        "join", cmd_join,
+        "Record that you worked on a task in a role, for work that ran through no other qtask command, such as "
+        "a review in chat or planning and assigning a task as the lead.",
+    )
+    p.add_argument("id", help="task ID")
+    p.add_argument("--role", required=True, help=", ".join(ROLES))
+    p.add_argument("--did", metavar="TEXT", help="one or two lines on what you did")
+
+    p = command(
+        "notask", cmd_notask,
+        "Say that this session works with no task, with the reason: a chat, a one-line answer, research asked in "
+        "passing. The hooks stop asking and the gate lets edits pass. It ends when the session claims a task.",
+    )
+    p.add_argument("reason", nargs="?", help="why this session needs no task")
+    p.add_argument("--clear", action="store_true", help="end it: the session needs a task again")
+
+    p = command(
+        "hook", cmd_hook,
+        "Entry points for Claude Code hooks. Reads the hook's JSON on stdin and prints what that hook expects: "
+        "session-start and prompt print context text, pre-tool prints the gate decision as JSON, subagent-start "
+        "prints context JSON. An error never blocks the session.",
+    )
+    p.add_argument("name", choices=HOOKS, help=", ".join(HOOKS))
     return parser
 
 
@@ -7639,6 +9239,7 @@ def execute(args):
         try:
             conn = open_db()
             ctx = Ctx(conn, args)
+            resolve_identity(ctx)
             ctx.auto_released = release_expired(ctx)
             result = args.func(ctx)
             if ctx.backup_due:
@@ -7682,6 +9283,7 @@ def main(argv=None):
             args.rest = pull_globals(args, args.rest or [])
         except QtaskError as exc:
             return fail(args, exc.code, exc.message, exc.exit_code, exc.extra)
+    args.label_source = "--agent" if (args.agent or "").strip() else "QTASK_AGENT" if env_text("QTASK_AGENT") else None
     args.agent = (args.agent or os.environ.get("QTASK_AGENT") or UNKNOWN_AGENT).strip() or UNKNOWN_AGENT
     try:
         load_inputs(args)
@@ -7700,8 +9302,8 @@ def main(argv=None):
     try:
         if args.json:
             print(json_text(args, {"ok": True, "schema": JSON_SCHEMA, **data}))
-        else:
-            print(text)
+        elif text or args.command != "hook":
+            print(text)  # A hook with nothing to say prints nothing.
         sys.stdout.flush()
     except BrokenPipeError:
         with contextlib.suppress(OSError):
@@ -7716,6 +9318,10 @@ def json_text(args, payload):
 
 
 def fail(args, code, message, exit_code, extra):
+    if getattr(args, "command", None) == "hook" and not args.json:
+        # A hook must never stop the session it serves: say why on stderr and let the tool call pass.
+        print(f"qtask: hook skipped: {message}", file=sys.stderr)
+        return EXIT_OK
     if args.json:
         error = {"code": code, "message": message, "exit_code": exit_code, **extra}
         print(json_text(args, {"ok": False, "schema": JSON_SCHEMA, "error": error}))

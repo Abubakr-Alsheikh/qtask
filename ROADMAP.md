@@ -28,6 +28,15 @@ Done in 0.4.0: leases that follow activity and release themselves, planned and b
 - **Claude Code plugin**: package the skill as a plugin, so installing it is one command.
 - **Shell completion** for bash, zsh and PowerShell.
 
+## 0.9: who worked on a task
+
+Done in 0.9.0: a code name per session, roles per task (owner, worker, reviewer, lead), `who`, `contact`, `agents`, `join`, `notask`, liveness from the session records, and hook entry points with a gate on edits and commits. See [CHANGELOG.md](CHANGELOG.md).
+
+- **Code names on the team hub**: use the code as the agent name on `publish` and `hub-pull`, so local and hub history name the same agent.
+- **Git hook installer**: an opt-in `commit-msg` hook per repo that runs `scan` and checks for an active task.
+- **`scan` for code names**: find a registered code name in staged changes and messages, as it finds task IDs.
+- **Gone owners in `report`**: open tasks whose only owner is gone.
+
 ## Later ideas
 
 - Other issue trackers for `promote` and `sync`, such as GitLab.
