@@ -73,7 +73,7 @@ HAS_FTS5 = sqlite_has_fts5()
 ARABIC ="إصلاح زر الإرسال «ذاكر» في الاختبار"
 RACE_ROUNDS = 5
 RACE_PROCESSES = 20
-LATEST_SCHEMA = 12
+LATEST_SCHEMA = 13
 BUG_BODY = "Steps: save a file\nExpected: it saves\nActual: it crashes"
 SCISSORS = "# ------------------------ >8 ------------------------"
 
@@ -98,8 +98,13 @@ class Base(unittest.TestCase):
         self.home = tempfile.mkdtemp(prefix="qtask-test-")
         self.addCleanup(force_rmtree, self.home)
         self.env = {**os.environ, "QTASK_HOME": self.home}
-        for name in ("QTASK_AGENT", "QTASK_SIDES", "QTASK_AREAS", "QTASK_LIMIT"):
+        for name in (
+            "QTASK_AGENT", "QTASK_SIDES", "QTASK_AREAS", "QTASK_LIMIT", "QTASK_AGENT_CODE", "QTASK_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID", "CLAUDE_ENV_FILE", "CLAUDE_CONFIG_DIR",
+        ):
             self.env.pop(name, None)
+        # No test reads the real session records of the machine that runs it.
+        self.env["QTASK_CLAUDE_SESSIONS"] = str(Path(self.home) / "no-sessions")
         self.assertNotEqual(Path(self.home).resolve(), REAL_DB.parent.resolve())
 
     def run_qtask(self, *args, agent=None, cwd=None, env=None, stdin=None):
@@ -587,7 +592,8 @@ class Fields(Base):
         self.js("comment", parent, "note")
         data = self.js("show", parent.lower())
         self.assertEqual(
-            set(data), {"ok", "schema", "task", "children", "todos", "comments", "comment_count", "links", "commits", "event_count", "hub"}
+            set(data), {"ok", "schema", "task", "children", "todos", "comments", "comment_count", "links", "commits", "event_count", "hub",
+                        "participants"}
         )
         self.assertIsNone(data["hub"])
         self.assertEqual([c["id"] for c in data["children"]], [child])
@@ -3201,7 +3207,7 @@ class SmartOrder(Base):
 
     def test_schema_11_adds_due_and_views_only(self):
         self.add("x")
-        self.assertEqual([r[1] for r in self.sql("PRAGMA table_info(tasks)")][-1], "due")
+        self.assertIn("due", [r[1] for r in self.sql("PRAGMA table_info(tasks)")])
         self.assertEqual([r[1] for r in self.sql("PRAGMA table_info(views)")],
                          ["project", "name", "command", "args", "created_by", "created_at", "updated_at"])
 
@@ -3447,6 +3453,830 @@ class Config(Base):
         self.assertIn("length(side) BETWEEN 1 AND 30", sql)
         self.assertIn("status IN (", sql)
         self.assertIn("visibility IN (", sql)
+        self.assertEqual(self.sql("PRAGMA integrity_check"), [("ok",)])
+
+
+class IdentityBase(Base):
+    """Helpers for sessions: each has an ID, and a record file when the test wants it to look alive."""
+
+    def setUp(self):
+        super().setUp()
+        self.sessions = Path(self.home) / "sessions"
+        self.sessions.mkdir()
+        self.env["QTASK_CLAUDE_SESSIONS"] = str(self.sessions)
+
+    def session(self, sid, **extra):
+        return {**self.env, "QTASK_SESSION_ID": sid, **extra}
+
+    def code(self, sid):
+        return self.js("whoami", env=self.session(sid))["code"]
+
+    def record(self, sid, name="work", pid=None, status="idle", tail=""):
+        pid = os.getpid() if pid is None else pid
+        data = {"pid": pid, "sessionId": sid, "name": name, "status": status, "updatedAt": int(time.time() * 1000)}
+        (self.sessions / f"{pid}-{sid}.json").write_text(json.dumps(data) + tail, encoding="utf-8")
+
+    def dead_pid(self):
+        done = subprocess.Popen([sys.executable, "-c", "pass"])
+        done.wait()
+        return done.pid
+
+    def hook(self, name, payload=None, env=None, json_flag=False, expect=0):
+        args = ["hook", name] + (["--json"] if json_flag else [])
+        result = self.run_qtask(*args, env=env or self.env, stdin=json.dumps(payload or {}))
+        self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
+        return result
+
+
+class CodeNames(IdentityBase):
+    def test_code_is_stable_per_session_and_a_word_pair(self):
+        first = self.js("whoami", env=self.session("session-one"))
+        again = self.js("whoami", env=self.session("session-one"))
+        other = self.js("whoami", env=self.session("session-two"))
+        self.assertRegex(first["code"], r"^[a-z]+-[a-z]+-[0-9a-f]{2}$")
+        self.assertEqual(first["code"], again["code"])
+        self.assertNotEqual(first["code"], other["code"])
+        self.assertEqual((first["identified"], first["kind"], first["label"]), (True, "session", first["code"]))
+        self.assertEqual(first["sources"], {"code": "session", "label": "code"})
+        self.assertEqual(first["session"], "session-")
+        self.assertEqual(self.sql("SELECT count(*) FROM agents")[0][0], 2)
+        qtask = load_qtask()
+        self.assertEqual((len(set(qtask.CODE_ADJECTIVES)), len(set(qtask.CODE_NOUNS))), (64, 64))
+        self.assertEqual(first["code"], qtask.mint_code("session-one"))
+
+    def test_no_session_keeps_the_old_behaviour(self):
+        data = self.js("whoami")
+        self.assertEqual((data["identified"], data["code"], data["label"]), (False, None, "unknown"))
+        self.assertIn("No code name", self.run_qtask("whoami").stdout)
+        task = self.add()
+        self.js("comment", task, "note", agent="be-fix")
+        self.assertEqual(self.sql("SELECT actor, agent_code FROM events WHERE field = 'comment'"), [("be-fix", None)])
+        self.assertEqual(self.sql("SELECT code, kind FROM agents"), [("be-fix", "legacy")])
+        self.assertEqual(self.js("whoami", agent="be-fix")["identified"], False)
+
+    def test_a_taken_code_gets_a_longer_tail(self):
+        qtask = load_qtask()
+        short, longer = qtask.mint_code("clash"), qtask.mint_code("clash", 4)
+        self.add()
+        self.sql(
+            "INSERT INTO agents(code, kind, session_id, first_seen, last_seen) VALUES (?, 'session', 'someone-else', 'x', 'x')",
+            short,
+        )
+        self.assertEqual(self.code("clash"), longer)
+        self.assertTrue(longer.startswith(short))
+
+    def test_session_without_a_label_is_never_unknown(self):
+        env = self.session("s1")
+        code = self.code("s1")
+        task = self.js("add", "x", "--project", self.project, env=env)["task"]
+        self.assertEqual(task["created_by"], code)
+        self.js("claim", task["id"], env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [(code, code)])
+        self.assertEqual(self.sql("SELECT DISTINCT actor, agent_code FROM events"), [(code, code)])
+        self.js("comment", task["id"], "hello", env=env)
+        self.assertEqual(self.sql("SELECT author, author_code FROM comments"), [(code, code)])
+
+    def test_sources_in_order(self):
+        fixed = self.js("whoami", env={**self.env, "QTASK_AGENT_CODE": "build-bot"})
+        self.assertEqual((fixed["code"], fixed["kind"], fixed["fixed"], fixed["liveness"]), ("build-bot", "fixed", True, "fixed"))
+        self.assertEqual(fixed["sources"]["code"], "QTASK_AGENT_CODE")
+        mine = self.code("s1")
+        exported = self.js("whoami", env=self.session("s1", QTASK_AGENT_CODE=mine))
+        self.assertEqual((exported["code"], exported["sources"]["code"]), (mine, "QTASK_AGENT_CODE"))
+        # A variable left by an earlier session: the session ID wins and mints a new code.
+        stale = self.js("whoami", env=self.session("s2", QTASK_AGENT_CODE=mine))
+        self.assertNotEqual(stale["code"], mine)
+        self.assertEqual(stale["sources"]["code"], "session")
+        claude = self.js("whoami", env={**self.env, "CLAUDE_CODE_SESSION_ID": "s1"})
+        self.assertEqual(claude["code"], mine)
+        both = self.js("whoami", env={**self.env, "CLAUDE_CODE_SESSION_ID": "s1", "QTASK_SESSION_ID": "s2"})
+        self.assertEqual(both["code"], stale["code"])
+        bad = self.js("whoami", env={**self.env, "QTASK_AGENT_CODE": "two words"}, expect=2)
+        self.assertEqual(bad["error"]["code"], "bad_code")
+
+    def test_the_first_label_is_the_sessions_own_and_others_are_subagents(self):
+        env = self.session("lead")
+        lead = self.js("whoami", agent="planner", env=env)
+        self.assertRegex(lead["code"], r"^[a-z]+-[a-z]+-[0-9a-f]{2}$")
+        self.assertEqual((lead["label"], lead["kind"], lead["sources"]["label"]), ("planner", "session", "--agent"))
+        self.assertEqual(self.js("whoami", env=env)["label"], "planner")
+        worker = self.js("whoami", agent="w-one", env=env)
+        self.assertEqual((worker["code"], worker["kind"], worker["parent_code"]), (f"{lead['code']}/w-one", "subagent", lead["code"]))
+        task = self.add()
+        self.js("claim", task, agent="w-one", env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("w-one", f"{lead['code']}/w-one")])
+        # The parent is another agent: the subagent's claim holds against it.
+        self.assertEqual(self.js("claim", task, env=env, expect=3)["error"]["code"], "claim_conflict")
+        self.assertEqual(self.js("claim", task, agent="w-two", env=env, expect=3)["error"]["code"], "claim_conflict")
+        who = self.js("who", task)["participants"]
+        self.assertEqual([(p["code"], p["role"], p["kind"]) for p in who], [(f"{lead['code']}/w-one", "owner", "subagent")])
+
+    def test_a_label_used_as_a_subagent_becomes_the_sessions_own(self):
+        env = self.session("s1")
+        code = self.code("s1")
+        task = self.add()
+        self.js("claim", task, agent="be-fix", env=env)
+        self.assertIn("qtask iam --label be-fix", self.run_qtask("whoami", agent="be-fix", env=env).stdout)
+        self.assertEqual(self.js("iam", "--label", "other", agent="be-fix", env=env, expect=2)["error"]["code"], "bad_usage")
+        data = self.js("iam", "--label", "be-fix", agent="be-fix", env=env)
+        self.assertEqual((data["code"], data["label"], data["kind"]), (code, "be-fix", "session"))
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("be-fix", code)])
+        self.assertEqual(self.sql("SELECT agent_code, role FROM participants"), [(code, "owner")])
+        self.assertEqual(self.js("whoami", agent="be-fix", env=env)["code"], code)
+        self.js("comment", task, "still mine", agent="be-fix", env=env)
+        self.assertEqual(self.sql("SELECT count(*) FROM participants")[0][0], 1)
+
+    def test_fixed_agents_setting_gives_a_name_its_own_code(self):
+        self.js("config", "set", "fixed_agents", "Build-Bot,deploy-bot", "--global")
+        data = self.js("whoami", agent="build-bot", env=self.session("s1"))
+        self.assertEqual((data["code"], data["kind"], data["sources"]["code"]), ("build-bot", "fixed", "fixed_agents"))
+        task = self.add()
+        self.js("comment", task, "built", agent="build-bot", env=self.session("s1"))
+        person = self.js("who", task)["participants"][0]
+        self.assertEqual((person["code"], person["liveness"], person["contact"]["via"]), ("build-bot", "fixed", "channel"))
+
+    def test_twenty_processes_register_one_session_and_many(self):
+        self.add()
+        env = self.env
+        self.env = self.session("shared")
+        try:
+            results = self.race([["whoami", "--json"] for _ in range(RACE_PROCESSES)])
+        finally:
+            self.env = env
+        for (out, err), code in results:
+            self.assertEqual(code, 0, out + err)
+            self.assert_no_lock_error(out + err)
+        self.assertEqual(len({json.loads(out)["code"] for (out, _), _ in results}), 1)
+        self.assertEqual(self.sql("SELECT count(*) FROM agents")[0][0], 1)
+        start_at = time.time() + 3.0
+        script = (
+            "import runpy, sys, time\n"
+            f"t = {start_at!r}\n"
+            "while time.time() < t: time.sleep(0.001)\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        processes = [
+            subprocess.Popen(
+                [*PYTHON, "-c", script, str(QTASK), "whoami", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding="utf-8", cwd=self.home, env=self.session(f"many-{n}"),
+            )
+            for n in range(RACE_PROCESSES)
+        ]
+        many = [(p.communicate(timeout=180), p.returncode) for p in processes]
+        for (out, err), code in many:
+            self.assertEqual(code, 0, out + err)
+            self.assert_no_lock_error(out + err)
+        self.assertEqual(len({json.loads(out)["code"] for (out, _), _ in many}), RACE_PROCESSES)
+        self.assertEqual(self.sql("SELECT count(*) FROM agents")[0][0], RACE_PROCESSES + 1)
+
+
+class ClaimsByCode(IdentityBase):
+    def test_a_rename_keeps_the_claim_and_another_session_gets_exit_3(self):
+        env = self.session("s1")
+        task = self.add()
+        self.js("claim", task, agent="old-name", env=env)
+        code = self.js("whoami", env=env)["code"]
+        renamed = self.js("iam", "--label", "new-name", env=env)
+        self.assertEqual((renamed["code"], renamed["label"]), (code, "new-name"))
+        self.assertIn(task, self.run_qtask("iam", "--label", "newer", env=env).stdout)
+        self.js("iam", "--label", "new-name", env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("new-name", code)])
+        self.assertEqual(self.js("whoami", env=env)["active_tasks"][0]["id"], task)
+        before = self.sql("SELECT claim_expires_at FROM tasks")[0][0]
+        self.sql("UPDATE tasks SET claim_expires_at = '2999-01-01T00:00:00Z', claim_ttl_hours = 1")
+        self.js("claim", task, agent="new-name", env=env)
+        self.js("comment", task, "still mine", env=env)
+        self.assertNotEqual(before, "")
+        self.assertEqual(self.sql("SELECT count(*) FROM participants WHERE role = 'owner'")[0][0], 1)
+        other = self.js("claim", task, env=self.session("s2"), expect=3)
+        self.assertEqual(other["error"]["claimed_by"], "new-name")
+        # The same label in another session is another agent: codes decide.
+        self.assertEqual(self.js("claim", task, agent="new-name", env=self.session("s3"), expect=3)["error"]["code"], "claim_conflict")
+        self.assertEqual(self.js("release", task, agent="new-name", env=self.session("s3"), expect=3)["error"]["code"], "claim_conflict")
+        self.js("release", task, env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [(None, None)])
+
+    def test_a_claim_by_name_gets_the_code_on_the_holders_next_write(self):
+        task = self.add()
+        self.js("claim", task, agent="be-fix")
+        self.assertEqual(self.sql("SELECT claimed_code FROM tasks"), [(None,)])
+        env = self.session("s1")
+        code = self.js("whoami", agent="be-fix", env=env)["code"]
+        self.js("comment", task, "on it", agent="be-fix", env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("be-fix", code)])
+
+    def test_a_takeover_of_an_expired_claim_changes_the_code(self):
+        task = self.add()
+        first, second = self.code("s1"), self.code("s2")
+        self.js("claim", task, agent="same", env=self.session("s1"))
+        self.assertEqual(self.sql("SELECT claimed_code FROM tasks"), [(f"{first}/same",)])
+        self.sql("UPDATE tasks SET claim_expires_at = '2000-01-01T00:00:00Z'")
+        self.js("claim", task, agent="same", env=self.session("s2"))
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("same", f"{second}/same")])
+        self.js("done", task, "--evidence", "ran it", agent="same", env=self.session("s2"))
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [(None, None)])
+
+    def test_iam_moves_a_new_session_onto_its_old_code(self):
+        task = self.add()
+        old = self.code("before-resume")
+        self.js("claim", task, env=self.session("before-resume"))
+        new_env = self.session("after-resume")
+        self.assertNotEqual(self.code("after-resume"), old)
+        moved = self.js("iam", old, env=new_env)
+        self.assertEqual(moved["code"], old)
+        self.assertEqual(self.js("whoami", env=new_env)["active_tasks"][0]["id"], task)
+        self.js("comment", task, "back", env=new_env)
+        self.assertEqual(self.sql("SELECT count(*) FROM agents WHERE alias_of = ?", old)[0][0], 1)
+        missing = self.js("iam", "no-such-code", env=new_env, expect=5)
+        self.assertEqual(missing["error"]["code"], "agent_not_found")
+        self.assertEqual(self.js("iam", env=new_env, expect=2)["error"]["code"], "bad_usage")
+        plain = self.run_qtask("iam", old)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn(f"export QTASK_AGENT_CODE={old}", plain.stdout)
+
+    def test_iam_refuses_a_code_whose_session_still_runs(self):
+        self.add()
+        held = self.code("running")
+        self.record("running")
+        taken = self.js("iam", held, env=self.session("thief"), expect=4)
+        self.assertEqual(taken["error"]["code"], "code_taken")
+        self.assertEqual(self.js("whoami", env=self.session("running"))["code"], held)
+
+    def test_adopt_links_an_old_name_with_its_claim_and_history(self):
+        task, other = self.add(), self.add("other")
+        self.js("claim", task, agent="be-fix-5")
+        self.js("comment", other, "a note", agent="be-fix-5")
+        env = self.session("s1")
+        code = self.code("s1")
+        self.assertEqual(self.js("iam", "--adopt", "nobody", env=env, expect=5)["error"]["code"], "agent_not_found")
+        self.js("iam", "--adopt", "be-fix-5", env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks WHERE id = ?", task), [(code, code)])
+        self.assertEqual(
+            sorted(self.sql("SELECT task_id, agent_code, role FROM participants")),
+            sorted([(task, code, "owner"), (other, code, "worker")]),
+        )
+        self.assertEqual(self.sql("SELECT alias_of FROM agents WHERE code = 'be-fix-5'"), [(code,)])
+        # A later write under the old name, from a shell with no session, lands on the same agent.
+        self.js("comment", other, "more", agent="be-fix-5")
+        self.assertEqual(self.sql("SELECT count(*) FROM participants WHERE agent_code = 'be-fix-5'")[0][0], 0)
+        self.assertEqual(self.js("iam", "--adopt", "be-fix-5", env=env)["code"], code)
+
+
+class Participants(IdentityBase):
+    def test_roles_follow_the_commands(self):
+        maker, owner, helper, checker = (self.session(s) for s in ("maker", "owner", "helper", "checker"))
+        task = self.js("add", "x", "--project", self.project, env=maker)["task"]["id"]
+        self.assertEqual(self.js("who", task)["participants"], [])
+        self.assertIn("No agent has worked on", self.run_qtask("who", task).stdout)
+        self.js("claim", task, env=owner)
+        self.js("comment", task, "a finding", env=helper)
+        self.js("todo", task, "add", "a step", env=helper)
+        self.js("todo", task, "done", "1", env=owner)
+        self.js("set", task, "--status", "needs_review", env=owner)
+        self.js("comment", task, "looks odd", env=checker)
+        self.js("reject", task, "--reason", "fix the step", env=checker)
+        self.js("set", task, "--status", "needs_review", env=owner)
+        self.js("approve", task, "--evidence", "ran the tests", env=checker)
+        people = self.js("who", task)["participants"]
+        codes = {name: self.code(name) for name in ("maker", "owner", "helper", "checker")}
+        self.assertEqual(
+            [(p["code"], p["role"]) for p in people],
+            [(codes["owner"], "owner"), (codes["checker"], "reviewer"), (codes["helper"], "worker")],
+        )
+        self.assertNotIn(codes["maker"], [p["code"] for p in people])
+        self.assertEqual(people[0]["kind"], "session")
+        self.assertGreater(people[0]["events"], 3)
+        self.assertEqual([p["code"] for p in self.js("who", task, "--role", "reviewer")["participants"]], [codes["checker"]])
+        self.assertEqual(self.js("who", task, "--role", "boss", expect=2)["error"]["code"], "bad_usage")
+        text = self.run_qtask("who", task).stdout
+        self.assertLess(text.index("owner "), text.index("reviewer "))
+        self.assertIn(f"qtask contact {task}", text)
+        shown = self.js("show", task)
+        self.assertEqual(len(shown["participants"]), 3)
+        self.assertIn("Worked on by:", self.run_qtask("show", task).stdout)
+
+    def test_an_owner_who_released_keeps_one_row_and_two_roles_are_two_rows(self):
+        env = self.session("s1")
+        task = self.add()
+        self.js("claim", task, env=env)
+        self.js("release", task, env=env)
+        self.js("comment", task, "after the release", env=env)
+        self.assertEqual(self.sql("SELECT role FROM participants"), [("owner",)])
+        self.js("join", task, "--role", "reviewer", "--did", "read the diff", env=env)
+        self.assertEqual(sorted(self.sql("SELECT role, did FROM participants")), [("owner", None), ("reviewer", "read the diff")])
+
+    def test_join_records_a_lead_and_what_it_did(self):
+        env = self.session("lead")
+        task = self.add()
+        data = self.js("join", task, "--role", "lead", "--did", "planned it and gave it to two workers", env=env)
+        self.assertEqual((data["role"], data["participants"][0]["role"]), ("lead", "lead"))
+        self.assertEqual(data["participants"][0]["did"], "planned it and gave it to two workers")
+        self.js("comment", task, "note from the lead", env=env)
+        self.assertEqual(self.sql("SELECT role, events FROM participants"), [("lead", 2)])
+        self.assertEqual(self.js("join", task, "--role", "boss", env=env, expect=2)["error"]["code"], "bad_usage")
+        self.assertEqual(self.js("join", task, "--role", "worker", expect=2)["error"]["code"], "no_identity")
+        self.assertEqual(self.js("join", "APP-99", "--role", "worker", env=env, expect=5)["error"]["code"], "task_not_found")
+        self.js("join", task, "--role", "worker", agent="plain-name")
+        self.assertIn(("plain-name", "worker"), self.sql("SELECT agent_code, role FROM participants"))
+
+    def test_split_prompt_and_owner_flag_record_roles(self):
+        env = self.session("lead")
+        code = self.code("lead")
+        parent = self.add("both sides")
+        self.js("split", parent, "--part", "be", "--part", "fe", env=env)
+        self.assertEqual(self.sql("SELECT task_id, agent_code, role FROM participants"), [(parent, code, "lead")])
+        child = self.sql("SELECT id FROM tasks WHERE parent_id = ? ORDER BY id", parent)[0][0]
+        self.js("prompt", child, agent="w-be", env=env)
+        self.assertIn((child, code, "lead"), self.sql("SELECT task_id, agent_code, role FROM participants"))
+        self.assertEqual(self.sql("SELECT count(*) FROM agents WHERE kind = 'subagent'")[0][0], 0)
+        self.js("set", child, "--owner", "developer", env=env)
+        self.assertIn((child, "developer", "owner"), self.sql("SELECT task_id, agent_code, role FROM participants"))
+        self.assertEqual(self.sql("SELECT kind FROM agents WHERE code = 'developer'"), [("person",)])
+
+    def test_did_comes_from_the_handback_then_evidence_then_counts(self):
+        task = self.add()
+        self.js("comment", task, "one", agent="counter")
+        self.js("comment", task, "two", agent="counter")
+        self.js("todo", task, "add", "step", agent="counter")
+        self.js("claim", task, agent="closer")
+        self.js("todo", task, "done", "1", agent="closer")
+        did = {p["code"]: p["did"] for p in self.js("who", task)["participants"]}
+        self.assertEqual(did["counter"], "2 comments, 1 checklist change")
+        self.js("done", task, "--evidence", "tests pass: 12 of 12", agent="closer")
+        did = {p["code"]: p["did"] for p in self.js("who", task)["participants"]}
+        self.assertEqual(did["closer"], "tests pass: 12 of 12")
+        other = self.add("second")
+        self.js("comment", other, "Summary: moved the parser\nChecks run: unit tests\nLeft: nothing", "--kind", "handback", agent="closer")
+        self.assertEqual(self.js("who", other)["participants"][0]["did"], "moved the parser")
+        self.assertIn("did: <<<text by closer>>> moved the parser <<<end>>>", self.run_qtask("who", other, agent="reader").stdout)
+
+    def test_brief_and_claim_name_the_agents_before_you(self):
+        first = self.session("first")
+        task = self.add()
+        self.js("claim", task, env=first)
+        self.js("release", task, env=first)
+        code = self.code("first")
+        self.assertNotIn("Worked on by", self.run_qtask("brief", task, env=first).stdout)
+        brief = self.run_qtask("brief", task, env=self.session("second")).stdout
+        self.assertIn(f"Worked on by: {code} (owner, recent)", brief)
+        self.assertIn(f"Ask them: qtask contact {task}", brief)
+        claimed = self.run_qtask("claim", task, env=self.session("second"))
+        self.assertIn(f"Worked on before by: {code} (owner, recent)", claimed.stdout)
+        data = self.js("claim", task, env=self.session("second"))
+        self.assertEqual(len(data["participants"]), 2)
+
+
+class Liveness(IdentityBase):
+    def state(self, task, code):
+        return next(p for p in self.js("who", task)["participants"] if p["code"] == code)
+
+    def test_live_recent_gone_from_session_records(self):
+        task = self.add()
+        env = self.session("s1")
+        code = self.code("s1")
+        self.js("comment", task, "x", env=env)
+        person = self.state(task, code)
+        self.assertEqual((person["liveness"], person["contact"]), ("recent", {"via": "session", "to": None}))
+        self.record("s1", name="figures run", status="busy")
+        person = self.state(task, code)
+        self.assertEqual((person["liveness"], person["status"], person["session_name"]), ("live", "busy", "figures run"))
+        self.assertEqual(person["contact"], {"via": "session", "to": "figures run"})
+        self.assertEqual([p["code"] for p in self.js("who", task, "--live")["participants"]], [code])
+        for path in self.sessions.glob("*.json"):
+            path.unlink()
+        self.record("s1", pid=self.dead_pid())
+        person = self.state(task, code)
+        self.assertEqual((person["liveness"], person["status"], person["contact"]["via"]), ("gone", None, "none"))
+        self.assertEqual(self.js("who", task, "--live")["participants"], [])
+        for path in self.sessions.glob("*.json"):
+            path.unlink()
+        self.sql("UPDATE agents SET last_seen = '2020-01-01T00:00:00Z'")
+        self.assertEqual(self.state(task, code)["liveness"], "gone")
+
+    def test_a_rename_shows_the_name_then_and_now(self):
+        task = self.add()
+        env = self.session("s1")
+        self.record("s1", name="first name")
+        code = self.code("s1")
+        self.js("comment", task, "x", env=env)
+        for path in self.sessions.glob("*.json"):
+            path.unlink()
+        self.record("s1", name="second name")
+        self.sql("UPDATE agents SET last_seen = '2020-01-01T00:00:00Z'")
+        self.assertEqual(self.code("s1"), code)
+        person = self.state(task, code)
+        self.assertEqual((person["session_name_then"], person["session_name"]), ("first name", "second name"))
+        names = json.loads(self.sql("SELECT names FROM agents WHERE code = ?", code)[0][0])
+        self.assertEqual([n["name"] for n in names], ["first name", "second name"])
+        text = self.run_qtask("who", task).stdout
+        self.assertIn('session "second name" (then "first name")', text)
+
+    def test_broken_records_are_skipped_and_trailing_bytes_are_read(self):
+        task = self.add()
+        env = self.session("s1")
+        code = self.code("s1")
+        self.js("comment", task, "x", env=env)
+        (self.sessions / "1.json").write_text("{not json", encoding="utf-8")
+        (self.sessions / "2.json").write_text("[1, 2]", encoding="utf-8")
+        (self.sessions / "3.json").write_text('{"sessionId": 7, "pid": "x"}', encoding="utf-8")
+        (self.sessions / "4.json").write_bytes(b"\xff\xfe\x00")
+        (self.sessions / "5.json").write_text('{"sessionId": "s1", "pid": "not a number", "name": 5}', encoding="utf-8")
+        self.assertEqual(self.state(task, code)["liveness"], "gone")
+        (self.sessions / "5.json").unlink()
+        self.record("s1", name="tail", tail='}\n{"left": "over"}')
+        person = self.state(task, code)
+        self.assertEqual((person["liveness"], person["session_name"]), ("live", "tail"))
+        self.env["QTASK_CLAUDE_SESSIONS"] = str(Path(self.home) / "missing")
+        self.assertEqual(self.state(task, code)["liveness"], "recent")
+
+    def test_another_host_is_never_live_and_a_subagent_follows_its_parent(self):
+        task = self.add()
+        env = self.session("s1")
+        code = self.code("s1")
+        self.js("comment", task, "x", agent="w-one", env=env)
+        self.record("s1", name="lead session")
+        sub = self.state(task, f"{code}/w-one")
+        self.assertEqual(sub["liveness"], "live")
+        self.assertEqual(sub["contact"], {"via": "parent", "to": "lead session", "parent": code, "subagent": "w-one"})
+        self.sql("UPDATE agents SET host = 'another-machine'")
+        self.assertEqual(self.state(task, f"{code}/w-one")["liveness"], "recent")
+        self.assertEqual(self.js("agents", "--live")["agents"], [])
+
+    def test_pid_check_never_signals_the_process(self):
+        qtask = load_qtask()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(qtask.pid_running(child.pid))
+            self.assertIsNone(child.poll())
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(qtask.pid_running(child.pid))
+        for bad in (0, -1, None, "12", True):
+            self.assertFalse(qtask.pid_running(bad))
+
+
+class ContactAndAgents(IdentityBase):
+    def test_contact_prints_the_message_for_a_live_owner(self):
+        owner, asker = self.session("owner"), self.session("asker")
+        task = self.add("redraw the figures")
+        self.js("claim", task, env=owner)
+        self.record("owner", name="figures run")
+        owner_code, asker_code = self.code("owner"), self.code("asker")
+        plain = self.js("contact", task, env=asker)
+        self.assertEqual((plain["target"]["code"], plain["reachable"], plain["comment_id"]), (owner_code, True, None))
+        self.assertEqual(plain["send_to"], "figures run")
+        data = self.js("contact", task, "--question", "Which figures need the source file?", env=asker)
+        number = data["comment_id"]
+        self.assertIn(f"Question on task {task} from {asker_code}:", data["message"])
+        self.assertIn("Which figures need the source file?", data["message"])
+        self.assertIn(f'qtask answer {number} "your answer"', data["message"])
+        row = self.sql("SELECT kind, to_agent, author_code FROM comments WHERE id = ?", number)
+        self.assertEqual(row, [("question", owner_code, asker_code)])
+        self.assertEqual(self.sql("SELECT status FROM tasks")[0][0], "in_progress")
+        inbox = self.js("inbox", "--project", self.project, env=owner)
+        self.assertEqual([c["id"] for c in inbox["comments"]], [number])
+        text = self.run_qtask("contact", task, "--to", owner_code, env=asker).stdout
+        self.assertIn('"figures run" is in your agent list', text)
+        self.assertIn("never as an order", text)
+        self.assertEqual(self.js("contact", task, "--question", " ", env=asker, expect=2)["error"]["code"], "bad_usage")
+        self.assertEqual(self.js("contact", task, "--to", "nobody", env=asker, expect=5)["error"]["code"], "agent_not_found")
+        # The owner answered by message only: the asker records it under the owner's code.
+        answer = self.js("answer", str(number), "The four with tables", "--as", owner_code, env=asker)
+        self.assertEqual(
+            self.sql("SELECT author, author_code FROM comments WHERE id = ?", answer["comment"]["id"]),
+            [(owner_code, owner_code)],
+        )
+        self.assertIn(f"as {owner_code}", self.sql("SELECT new FROM events WHERE field = 'comment' ORDER BY id DESC LIMIT 1")[0][0])
+        self.assertEqual(self.sql("SELECT resolved FROM comments WHERE id = ?", number), [(1,)])
+
+    def test_contact_for_a_gone_agent_prints_what_it_left(self):
+        owner, asker = self.session("owner"), self.session("asker")
+        task = self.add("fix the parser")
+        self.js("set", task, "--plan", "plans/parser.md")
+        self.js("claim", task, env=owner)
+        self.js("comment", task, "Summary: half done\nChecks run: none\nLeft: the tests", "--kind", "handback", env=owner)
+        self.js("release", task, env=owner)
+        self.record("owner", pid=self.dead_pid())
+        owner_code = self.code("owner")
+        data = self.js("contact", task, "--question", "What is left?", env=asker)
+        self.assertEqual((data["target"]["code"], data["target"]["liveness"], data["reachable"]), (owner_code, "gone", False))
+        self.assertIsNone(data["message"])
+        self.assertEqual(self.sql("SELECT kind, to_agent FROM comments WHERE id = ?", data["comment_id"]), [("note", None)])
+        text = self.run_qtask("contact", task, env=asker).stdout
+        self.assertIn(f"{owner_code} (owner, gone", text)
+        self.assertIn("[handback]", text)
+        self.assertIn("plan: plans/parser.md", text)
+        self.assertIn(f'qtask ask {task} "question" --to developer', text)
+        lonely = self.add("nobody here")
+        self.assertIsNone(self.js("contact", lonely, env=asker)["target"])
+        self.assertIn("No other agent has worked on", self.run_qtask("contact", lonely, env=asker).stdout)
+
+    def test_contact_prefers_the_live_agent_over_a_gone_owner(self):
+        task = self.add()
+        self.js("claim", task, env=self.session("owner"))
+        self.js("release", task, env=self.session("owner"))
+        self.js("comment", task, "helped", env=self.session("helper"))
+        self.record("owner", pid=self.dead_pid())
+        self.record("helper", name="helper run")
+        data = self.js("contact", task, env=self.session("asker"))
+        self.assertEqual((data["target"]["code"], data["target"]["role"]), (self.code("helper"), "worker"))
+
+    def test_inbox_and_next_find_comments_addressed_to_the_code(self):
+        env = self.session("s1")
+        code = self.js("whoami", agent="planner", env=env)["code"]
+        task = self.add()
+        asked = self.js("ask", task, "by code?", "--to", code, agent="someone")["comment"]["id"]
+        named = self.js("ask", task, "by label?", "--to", "planner", agent="someone")["comment"]["id"]
+        inbox = self.js("inbox", "--project", self.project, env=env)
+        self.assertEqual([c["id"] for c in inbox["comments"]], [asked, named])
+        steps = self.js("next", "--project", self.project, env=env)["steps"]
+        self.assertEqual([s["comment_id"] for s in steps if s["what"] == "inbox"], [asked, named])
+
+    def test_agents_lists_the_registry_and_show_lists_its_tasks(self):
+        task = self.add()
+        env = self.session("s1")
+        code = self.code("s1")
+        self.js("claim", task, env=env)
+        self.js("comment", task, "x", agent="old-style")
+        self.js("iam", "--note", "runs the figures", env=env)
+        self.record("s1", name="figures")
+        rows = {a["code"]: a for a in self.js("agents")["agents"]}
+        self.assertEqual(set(rows), {code, "old-style"})
+        self.assertEqual((rows[code]["kind"], rows[code]["liveness"], rows[code]["open_claims"]), ("session", "live", 1))
+        self.assertEqual((rows["old-style"]["kind"], rows["old-style"]["fixed"]), ("legacy", False))
+        self.assertEqual([a["code"] for a in self.js("agents", "--live")["agents"]], [code])
+        self.assertEqual([a["code"] for a in self.js("agents", "--kind", "legacy")["agents"]], ["old-style"])
+        self.assertEqual(self.js("agents", "--kind", "robot", expect=2)["error"]["code"], "bad_usage")
+        self.assertEqual(self.js("agents", "--limit", "1")["page"]["total"], 2)
+        shown = self.js("agents", "show", code)
+        self.assertEqual((shown["agent"]["note"], [t["task_id"] for t in shown["tasks"]]), ("runs the figures", [task]))
+        self.assertEqual(shown["tasks"][0]["role"], "owner")
+        self.assertEqual(self.js("agents", "show", "nobody", expect=5)["error"]["code"], "agent_not_found")
+        self.assertEqual(self.js("agents", "drop", expect=2)["error"]["code"], "bad_usage")
+        text = self.run_qtask("agents").stdout
+        self.assertIn(f'{code} session (live, idle) "figures", 1 claim', text)
+        self.assertNotIn("s1", json.dumps(self.js("agents")))
+
+
+class NoTaskAndHooks(IdentityBase):
+    def tool(self, sid, tool="Edit", **tool_input):
+        # A file in a repo: outside the data folder, the harness folder and the temp folder.
+        tool_input = tool_input or {"file_path": str(ROOT / "src" / "app.py")}
+        return {"session_id": sid, "tool_name": tool, "tool_input": tool_input, "cwd": self.home}
+
+    def gate(self, payload, env=None):
+        return self.js("hook", "pre-tool", env=env or self.env, stdin=json.dumps(payload))
+
+    def js(self, *args, stdin=None, **kwargs):
+        if stdin is None:
+            return super().js(*args, **kwargs)
+        result = self.run_qtask(*args, "--json", env=kwargs.get("env"), stdin=stdin)
+        self.assertEqual(result.returncode, kwargs.get("expect", 0), result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_notask_sets_and_clears_the_reason(self):
+        env = self.session("s1")
+        code = self.code("s1")
+        self.assertEqual(self.js("notask", "a chat", expect=2)["error"]["code"], "no_identity")
+        self.assertEqual(self.js("notask", env=env, expect=2)["error"]["code"], "bad_usage")
+        self.assertEqual(self.js("notask", "x", "--clear", env=env, expect=2)["error"]["code"], "bad_usage")
+        data = self.js("notask", "answering a question in chat", env=env)
+        self.assertEqual(data, {"ok": True, "schema": 1, "code": code, "no_task_reason": "answering a question in chat"})
+        self.assertEqual(self.js("whoami", env=env)["no_task_reason"], "answering a question in chat")
+        self.assertIn("no task: answering a question in chat", self.run_qtask("agents").stdout)
+        self.js("notask", "--clear", env=env)
+        self.assertIsNone(self.js("whoami", env=env)["no_task_reason"])
+        self.js("notask", "again", env=env)
+        self.js("claim", self.add(), env=env)
+        self.assertIsNone(self.js("whoami", env=env)["no_task_reason"])
+
+    def test_gate_reminds_for_a_day_then_blocks(self):
+        self.code("s1")
+        first = self.gate(self.tool("s1"))
+        self.assertEqual((first["decision"], first["why"], first["mode"]), ("remind", "no_task", "remind"))
+        output = first["output"]["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PreToolUse")
+        self.assertIn("qtask claim ID", output["additionalContext"])
+        self.assertNotIn("permissionDecision", output)
+        self.assertIn(first["blocks_from"], output["additionalContext"])
+        printed = self.hook("pre-tool", self.tool("s1"))
+        self.assertEqual(json.loads(printed.stdout), first["output"])
+        self.sql("UPDATE meta SET value = '2020-01-01T00:00:00Z' WHERE key = 'gate_started'")
+        later = self.gate(self.tool("s1"))
+        self.assertEqual((later["decision"], later["mode"]), ("deny", "block"))
+        output = later["output"]["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("qtask notask", output["permissionDecisionReason"])
+        printed = self.hook("pre-tool", self.tool("s1"))
+        self.assertEqual(json.loads(printed.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_gate_setting_switches_the_mode(self):
+        self.code("s1")
+        self.js("config", "set", "gate", "block", "--global")
+        self.assertEqual(self.gate(self.tool("s1"))["decision"], "deny")
+        self.js("config", "set", "gate", "remind", "--global")
+        check = self.gate(self.tool("s1"))
+        self.assertEqual((check["decision"], check["blocks_from"]), ("remind", None))
+        self.js("config", "set", "gate", "off", "--global")
+        self.assertEqual((self.gate(self.tool("s1"))["why"], self.hook("pre-tool", self.tool("s1")).stdout), ("gate_off", ""))
+        self.js("config", "set", "gate", "auto", "--global")
+        self.js("config", "set", "gate_trial_hours", "0", "--global")
+        self.assertEqual(self.gate(self.tool("s1"))["decision"], "deny")
+        off = self.gate(self.tool("s1"), env={**self.env, "QTASK_CFG_GATE": "off"})
+        self.assertEqual(off["decision"], "allow")
+        self.assertEqual(self.js("config", "set", "gate", "maybe", "--global", expect=2)["error"]["code"], "bad_config")
+
+    def test_gate_passes_with_a_claim_a_subagent_claim_a_led_task_or_notask(self):
+        self.js("config", "set", "gate", "block", "--global")
+        env = self.session("s1")
+        self.code("s1")
+        task = self.add()
+        self.assertEqual(self.gate(self.tool("s1"))["decision"], "deny")
+        self.js("claim", task, env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["why"], "active_task")
+        self.js("release", task, env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["decision"], "deny")
+        self.js("claim", task, agent="w-one", env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["why"], "active_task")
+        self.js("release", task, agent="w-one", env=env)
+        self.js("join", task, "--role", "lead", env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["why"], "leads_task")
+        self.js("done", task, "--evidence", "merged", env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["decision"], "deny")
+        self.js("notask", "reading logs for the developer", env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["why"], "notask")
+        # Another session's claim does not open the gate for this one.
+        self.js("claim", self.add("other"), env=self.session("s2"))
+        self.assertEqual(self.gate(self.tool("s3"))["decision"], "deny")
+
+    def test_gate_guards_edits_and_commits_only_and_leaves_free_paths(self):
+        self.js("config", "set", "gate", "block", "--global")
+        self.code("s1")
+        for tool in ("Write", "MultiEdit", "NotebookEdit"):
+            self.assertEqual(self.gate(self.tool("s1", tool))["decision"], "deny", tool)
+        notebook = self.tool("s1", "NotebookEdit", notebook_path=str(ROOT / "notes" / "n.ipynb"))
+        self.assertEqual(self.gate(notebook)["decision"], "deny")
+        for tool in ("Read", "Grep", "Glob", "WebFetch"):
+            self.assertEqual(self.gate(self.tool("s1", tool))["why"], "tool_not_guarded", tool)
+        for command in ("git commit -m x", "cd repo && git commit -am 'x'", "git -C repo commit -m x", "git add . ; git commit"):
+            self.assertEqual(self.gate(self.tool("s1", "Bash", command=command))["decision"], "deny", command)
+        for command in ("git status", "git log --grep commit", "echo git commits", "git commit-tree x", "ls"):
+            self.assertEqual(self.gate(self.tool("s1", "Bash", command=command))["decision"], "allow", command)
+        claude = Path.home() / ".claude" / "plans" / "note.md"
+        for free in (Path(self.home) / "plans" / "p.md", Path(tempfile.gettempdir()) / "scratch.py", claude):
+            self.assertEqual(self.gate(self.tool("s1", file_path=str(free)))["why"], "free_path", free)
+        relative = {"session_id": "s1", "tool_name": "Edit", "tool_input": {"file_path": "notes.md"}, "cwd": self.home}
+        self.assertEqual(self.gate(relative)["why"], "free_path")
+        in_repo = {"session_id": "s1", "tool_name": "Edit", "tool_input": {"file_path": "notes.md"}, "cwd": str(ROOT)}
+        self.assertEqual(self.gate(in_repo)["decision"], "deny")
+        # No session to speak of: nothing to guard.
+        self.assertEqual(self.gate({"tool_name": "Edit", "tool_input": {"file_path": "/repo/app.py"}})["why"], "no_session")
+
+    def test_a_hook_never_blocks_on_an_error_or_bad_input(self):
+        self.code("s1")
+        for raw in ("", "not json", "[1]", '{"tool_name": 5, "tool_input": "x"}'):
+            result = self.run_qtask("hook", "pre-tool", stdin=raw)
+            self.assertEqual((result.returncode, result.stdout), (0, ""), raw)
+        broken = Path(self.home) / "a-file"
+        broken.write_text("x", encoding="utf-8")
+        result = self.run_qtask("hook", "pre-tool", env={**self.env, "QTASK_HOME": str(broken)}, stdin=json.dumps(self.tool("s1")))
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertIn("hook skipped", result.stderr)
+        self.assertEqual(self.run_qtask("hook", "no-such-hook").returncode, 2)
+
+    def test_session_start_prints_the_code_and_task_and_exports_the_code(self):
+        env_file = Path(self.home) / "session-env.sh"
+        env = {**self.env, "CLAUDE_ENV_FILE": str(env_file)}
+        result = self.hook("session-start", {"session_id": "s1", "source": "startup"}, env=env)
+        code = self.code("s1")
+        self.assertIn(f"qtask: you are {code}", result.stdout)
+        self.assertIn("No active task. Before you change anything: qtask next, then qtask claim ID.", result.stdout)
+        self.assertIn("qtask who ID", result.stdout)
+        self.assertNotIn("qtask iam CODE", result.stdout)
+        self.assertEqual(env_file.read_text(encoding="utf-8"), f"export QTASK_AGENT_CODE={code}\n")
+        task = self.add("fix the login redirect")
+        self.js("claim", task, env=self.session("s1"))
+        self.js("set", task, "--next", "write the failing test", env=self.session("s1"))
+        self.record("s1", name="login work")
+        self.sql("UPDATE agents SET last_seen = '2020-01-01T00:00:00Z'")
+        again = self.hook("session-start", {"session_id": "s1", "source": "compact"}, env=env)
+        self.assertIn(f'you are {code} (session "login work")', again.stdout)
+        self.assertIn(f'Active task: {task} "fix the login redirect". Next: write the failing test Read it: qtask brief {task}', again.stdout)
+        self.assertNotIn("No active task", again.stdout)
+        data = self.js("hook", "session-start", env=env, stdin=json.dumps({"session_id": "s1"}))
+        self.assertEqual((data["code"], data["active_tasks"], data["identified"]), (code, [task], True))
+        resumed = self.hook("session-start", {"session_id": "brand-new", "source": "resume"}, env=self.env)
+        self.assertIn("qtask iam CODE", resumed.stdout)
+        # The label in the environment does not turn the hook's session into a subagent.
+        labelled = self.hook("session-start", {"session_id": "s1"}, env={**self.env, "QTASK_AGENT": "w-one"})
+        self.assertIn(f"you are {code}", labelled.stdout)
+        self.assertEqual(self.hook("session-start", {}).stdout, "")
+
+    def test_prompt_hook_reminds_only_a_session_with_no_task(self):
+        code = self.code("s1")
+        result = self.hook("prompt", {"session_id": "s1", "prompt": "hello"})
+        self.assertIn(f"qtask: {code} has no active task", result.stdout)
+        self.js("notask", "a chat", env=self.session("s1"))
+        self.assertEqual(self.hook("prompt", {"session_id": "s1"}).stdout, "")
+        self.js("notask", "--clear", env=self.session("s1"))
+        self.js("claim", self.add(), env=self.session("s1"))
+        self.assertEqual(self.hook("prompt", {"session_id": "s1"}).stdout, "")
+        self.assertEqual(self.hook("prompt", {}).stdout, "")
+
+    def test_subagent_start_names_the_parent_and_its_task(self):
+        code = self.code("s1")
+        task = self.add("split the parser")
+        self.js("claim", task, env=self.session("s1"))
+        result = self.hook("subagent-start", {"session_id": "s1", "agent_type": "general-purpose"})
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "SubagentStart")
+        self.assertIn(f"you are a subagent of {code}", output["additionalContext"])
+        self.assertIn(f"{code}/NAME", output["additionalContext"])
+        self.assertIn(f'{task} "split the parser"', output["additionalContext"])
+
+
+class IdentitySchema(Base):
+    def test_migration_from_schema_twelve_backfills_agents_and_roles(self):
+        qtask = load_qtask()
+        conn = sqlite3.connect(Path(self.home, "qtask.db"), isolation_level=None)
+        conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+        for version in range(1, 13):
+            qtask.MIGRATIONS[version](conn)
+            conn.execute("INSERT INTO schema_version VALUES (?, 'x')", (version,))
+        conn.execute(
+            "INSERT INTO projects(name, prefix, next_n, created_at, short_name) "
+            f"VALUES ('{self.project}', 'APP', 4, '2026-01-01T00:00:00Z', 'app')"
+        )
+        for task_id, holder, until in (("APP-1", "alice", "2999-01-01T00:00:00Z"), ("APP-2", None, None), ("APP-3", None, None)):
+            conn.execute(
+                "INSERT INTO tasks(id, project, title, status, claimed_by, claim_expires_at, created_by, created_at, "
+                "updated_at) VALUES (?, ?, 'old task', ?, ?, ?, 'maker', '2026-01-01T00:00:00Z', '2026-01-05T00:00:00Z')",
+                (task_id, self.project, "in_progress" if holder else "ready", holder, until),
+            )
+        events = [
+            ("APP-1", "maker", "created", None, "old task", "2026-01-01T00:00:00Z"),
+            ("APP-1", "alice", "claimed_by", None, "alice", "2026-01-02T00:00:00Z"),
+            ("APP-1", "alice", "status", "ready", "in_progress", "2026-01-02T00:00:00Z"),
+            ("APP-1", "bob", "comment", None, "#1 note", "2026-01-03T00:00:00Z"),
+            ("APP-1", "carol", "comment", None, "#2 review", "2026-01-04T00:00:00Z"),
+            ("APP-1", "carol", "status", "needs_review", "in_progress", "2026-01-04T00:00:01Z"),
+            ("APP-1", "alice", "comment", None, "#3 note as developer", "2026-01-05T00:00:00Z"),
+            ("APP-1", "unknown", "comment", None, "#4 note", "2026-01-05T00:00:00Z"),
+            ("APP-1", "qtask", "auto_released", "dave", "lease ended", "2026-01-05T00:00:00Z"),
+            ("APP-2", "maker", "created", None, "old task", "2026-01-01T00:00:00Z"),
+            ("APP-2", "alice", "claimed_by", None, "alice", "2026-01-02T00:00:00Z"),
+            ("APP-2", "bob", "claimed_by", "alice", None, "2026-01-03T00:00:00Z"),
+            ("APP-2", "alice", "comment", None, "#5 review", "2026-01-06T00:00:00Z"),
+            ("APP-3", "maker", "created", None, "old task", "2026-01-01T00:00:00Z"),
+        ]
+        conn.executemany("INSERT INTO events(task_id, actor, field, old, new, at) VALUES (?, ?, ?, ?, ?, ?)", events)
+        conn.execute(
+            "INSERT INTO comments(task_id, author, kind, body, created_at) VALUES "
+            "('APP-1', 'developer', 'note', 'said in chat', '2026-01-05T00:00:00Z'), "
+            "('APP-1', 'the-manager', 'note', 'said in a call', '2026-01-05T00:00:00Z')"
+        )
+        conn.close()
+        people = self.js("who", "APP-1")["participants"]
+        self.assertEqual(self.sql("SELECT version FROM schema_version"), [(n,) for n in range(1, LATEST_SCHEMA + 1)])
+        self.assertEqual(self.sql("PRAGMA integrity_check"), [("ok",)])
+        self.assertEqual(
+            dict(self.sql("SELECT code, kind FROM agents")),
+            {"alice": "legacy", "bob": "legacy", "carol": "legacy", "maker": "legacy", "developer": "person",
+             "the-manager": "person"},
+        )
+        self.assertEqual(
+            sorted(self.sql("SELECT task_id, agent_code, role, events FROM participants")),
+            [("APP-1", "alice", "owner", 3), ("APP-1", "bob", "worker", 1), ("APP-1", "carol", "reviewer", 2),
+             ("APP-2", "alice", "owner", 1), ("APP-2", "alice", "reviewer", 1), ("APP-2", "bob", "worker", 1)],
+        )
+        self.assertEqual(
+            self.sql("SELECT first_at, last_at FROM participants WHERE task_id = 'APP-1' AND agent_code = 'alice'"),
+            [("2026-01-02T00:00:00Z", "2026-01-05T00:00:00Z")],
+        )
+        self.assertEqual(self.sql("SELECT first_seen, last_seen FROM agents WHERE code = 'alice'"),
+                         [("2026-01-02T00:00:00Z", "2026-01-06T00:00:00Z")])
+        self.assertEqual([(p["code"], p["role"], p["liveness"]) for p in people],
+                         [("alice", "owner", "gone"), ("carol", "reviewer", "gone"), ("bob", "worker", "gone")])
+        self.assertEqual(self.js("who", "APP-3")["participants"], [])
+        # The open claim by name still works, and the old rows read as before.
+        self.assertEqual(self.js("claim", "APP-1", agent="bob", expect=3)["error"]["claimed_by"], "alice")
+        self.js("comment", "APP-1", "still here", agent="alice")
+        self.assertEqual(self.sql("SELECT events FROM participants WHERE task_id = 'APP-1' AND agent_code = 'alice'"), [(4,)])
+        self.assertEqual(self.sql("SELECT agent_code FROM events WHERE task_id = 'APP-1' AND actor = 'bob'"), [(None,)])
+        backup = sorted(Path(self.home, "backups").glob("qtask-*.jsonl"))[-1].read_text(encoding="utf-8")
+        self.assertIn('"table": "agents"', backup)
+        self.assertIn('"table": "participants"', backup)
+
+    def test_schema_13_adds_only(self):
+        self.add("x")
+        tables = {r[0] for r in self.sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertLessEqual({"agents", "participants", "tasks", "events", "comments", "commits"}, tables)
+        for table, column in (("events", "agent_code"), ("comments", "author_code"), ("commits", "agent_code"), ("tasks", "claimed_code")):
+            self.assertIn(column, [r[1] for r in self.sql(f"PRAGMA table_info({table})")])
+        for table, column in (("events", "actor"), ("comments", "author"), ("commits", "agent"), ("tasks", "claimed_by")):
+            self.assertIn(column, [r[1] for r in self.sql(f"PRAGMA table_info({table})")])
         self.assertEqual(self.sql("PRAGMA integrity_check"), [("ok",)])
 
 

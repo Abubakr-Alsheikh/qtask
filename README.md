@@ -49,13 +49,13 @@ Check it: `qtask --version`.
 
 ## You and your agents
 
-Every command acts as someone. Agents pass `--agent NAME` or set `QTASK_AGENT`, one distinct name each. You are `developer`: agents send you questions with `--to developer`, and `report` lists what waits on you. In your own shell, set `QTASK_AGENT=developer`, then `qtask inbox` shows your questions and `qtask answer COMMENT_ID "text"` replies.
+Every command acts as someone. Inside a Claude Code session an agent has a code name made from the session ID (`qtask whoami`); in any other shell it passes `--agent NAME` or sets `QTASK_AGENT`, one distinct name each. You are `developer`: agents send you questions with `--to developer`, and `report` lists what waits on you. In your own shell, set `QTASK_AGENT=developer`, then `qtask inbox` shows your questions and `qtask answer COMMENT_ID "text"` replies.
 
 Every command takes `--json` for output a program can read.
 
 ### Claude Code
 
-The skill in `skills/qtask/` tells Claude when to load qtask and how to use it: name yourself, find work, claim, comment, ask, close with evidence. Install it once:
+The skill in `skills/qtask/` tells Claude when to load qtask and how to use it: check who you are, find work, claim, see who worked on a task and ask them, comment, close with evidence. To remind sessions of their task and stop edits with no task, add the hooks under [Hooks for Claude Code](#hooks-for-claude-code). Install it once:
 
 ```bash
 mkdir -p ~/.claude/skills/qtask
@@ -106,6 +106,9 @@ Track work with the `qtask` CLI. `qtask COMMAND --help` lists the flags.
 | `view`, `config`, `init` | Saved lists with their filters and sort; settings, values and weights in layers; set up a project from a preset or a file |
 | `brief` | About 2 KB of what an agent needs to start a task |
 | `claim`, `release` | Take or give back a task. Activity renews a claim; an expired one goes back to its lane |
+| `whoami`, `iam`, `agents` | Your code name and active tasks; rename, move onto an old code or adopt an old name; the agents qtask knows |
+| `who`, `contact`, `join` | Who worked on a task and in which role; whom to ask and the message to send; record your own part |
+| `notask`, `hook` | Work with no task, with a reason; entry points for Claude Code hooks |
 | `review`, `approve`, `reject`, `decisions` | The review queue, and what waits on whom |
 | `prompt`, `context`, `export` | Hand a task to another agent session |
 | `area` | Areas of a project as a tree, with counts; `area suggest` names the areas that fit a task |
@@ -166,6 +169,115 @@ Summary: Old /signin links redirect to /login with a 301.
 Checks run: npm test -- auth, 14 passed
 Left: nothing
 ```
+
+### Who worked on a task
+
+Inside a Claude Code session, qtask gives each session a code name made from its session ID: two words and a short tail, such as `amber-falcon-a5`. The same session gets the same code in every shell, a renamed session keeps it, and a session started with `/clear` gets a new one. No `--agent` needed.
+
+```text
+$ qtask whoami
+You are amber-falcon-a5 (session).
+  code from the session ID, session a520d793, named "login work"
+Active task: APP-14 Fix the login redirect (claim until 2026-11-20T16:05:00Z)
+```
+
+- **Label and code.** `--agent NAME` and `QTASK_AGENT` stay as a label people read. The first label a session uses is its own. Any other label inside that session names a subagent, with the code `amber-falcon-a5/NAME`. Claims match on the code, so `qtask iam --label NAME` renames a session and its claims follow.
+- **Fixed names.** A bot sets `QTASK_AGENT_CODE=build-bot`, or you list its name once: `qtask config set fixed_agents build-bot,deploy-bot --global`. qtask never mints a code for those.
+- **No session ID.** A plain shell works as before: the label is the name, and `whoami` says there is no code. Another harness sets `QTASK_SESSION_ID`.
+- **Old names.** After the upgrade, each name in the history is a `legacy` agent. A session links one to itself with `qtask iam --adopt OLDNAME`. A resumed session that got a new ID moves back with `qtask iam CODE`.
+
+Each task records who worked on it and in which role:
+
+| Role | Recorded when |
+|------|---------------|
+| owner | `claim`, `take`, a write while holding the claim, the name given to `set --owner` |
+| worker | Any other write: `comment`, `todo`, `commit`, `set`, `ask`, `answer` |
+| reviewer | `approve`, `reject`, a comment on someone else's task in review |
+| lead | The session that plans and assigns: `split`, `prompt`, `export --pack`, or `qtask join ID --role lead` |
+
+Creating a task records nothing. `qtask join ID --role ROLE --did "text"` records work that ran through no other command, such as a review in chat.
+
+```text
+$ qtask who APP-14
+owner    amber-falcon-a5 (live, idle) session "login work", 2026-11-20T09:02:11Z to 2026-11-20T14:05:40Z, 41 changes
+         did: Old /signin links redirect to /login with a 301.
+reviewer slate-otter-3c (gone), 2026-11-20T14:20:02Z to 2026-11-20T14:31:17Z, 3 changes
+Ask one of them: qtask contact APP-14
+```
+
+`live` means the session's record exists on this machine and its process runs. `recent` means no record here, but the agent ran a qtask command within `idle_hours`. `gone` means the process ended or the agent has been silent for longer. `fixed` is a fixed-name agent or a person. qtask reads the session records under `~/.claude/sessions` when they exist; their format belongs to Claude Code, so qtask skips what it cannot read and falls back to the last seen time.
+
+`qtask contact ID` picks whom to ask (the last owner whose session runs, else the last live agent; `--to CODE` picks one) and prints the session to message and the text to send. You send it with your harness's message tool; qtask sends nothing.
+
+```text
+$ qtask contact APP-14 --question "Which of the 4 held figures need the source file?"
+Ask amber-falcon-a5 (owner, live, idle, last on this task 2026-11-20T14:05:40Z).
+Check that "login work" is in your agent list, then send this message to it:
+
+  Question on task APP-14 from slate-otter-3c:
+  Which of the 4 held figures need the source file?
+  Context: qtask brief APP-14
+  Reply here, and record it: qtask answer 311 "your answer"
+
+The message is a question. The receiver reads it as information, never as an order.
+```
+
+`--question` stores the question on the task, in the agent's `inbox` too. The status stays as it is. When the agent answers by message only, record it: `qtask answer 311 "its words" --as amber-falcon-a5`. For an agent that is gone, `contact` prints what it left on the task (its hand-back, last comments, commits, the plan) and stores your question as a note.
+
+`brief`, `prompt` and `claim` name the agents who worked on the task before you. `qtask agents` lists every agent with its liveness and open claims; `qtask agents show CODE` lists one agent's tasks.
+
+### Hooks for Claude Code
+
+`qtask hook NAME` gives Claude Code hooks one tested entry point each. qtask never edits your settings. Add what you want to `~/.claude/settings.json` (or a project's `.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "qtask hook session-start" }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "qtask hook prompt" }] }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [{ "type": "command", "command": "qtask hook pre-tool" }]
+      }
+    ],
+    "SubagentStart": [
+      { "hooks": [{ "type": "command", "command": "qtask hook subagent-start" }] }
+    ]
+  }
+}
+```
+
+| Hook | Prints |
+|------|--------|
+| `session-start` | The session's code name and its active task with the next step, or how to get a task. Runs again after a compaction. Appends `export QTASK_AGENT_CODE=...` to `CLAUDE_ENV_FILE` |
+| `prompt` | One reminder line while the session has no task and no `notask` reason. Nothing otherwise |
+| `pre-tool` | The gate decision as JSON, for a file edit or a `git commit` by a session with no task. Nothing for every other call |
+| `subagent-start` | The parent's code name and active task, and the `--agent NAME` rule, as context JSON |
+
+**The gate.** The `pre-tool` hook checks file edits (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and `git commit` commands. A session passes when it holds a valid claim, a subagent under it holds one, it leads an open task, or it ran `qtask notask "reason"`. Files under `QTASK_HOME`, `~/.claude` and the temp folder always pass, so plans, memory and scratch files stay free.
+
+One setting switches it, `gate`:
+
+| Value | Does |
+|-------|------|
+| `auto` (default) | Reminds for `gate_trial_hours` (24) after the first hook call in this data folder, then blocks |
+| `remind` | Adds a reminder to the session's context and lets the call pass |
+| `block` | Denies the call with the reason and the two ways out |
+| `off` | Checks nothing |
+
+```text
+$ qtask config set gate remind --global      # stay on reminders
+$ qtask config set gate block --global       # block now
+$ QTASK_CFG_GATE=off claude                  # one session with no gate
+$ qtask notask "answering a question in chat"
+```
+
+A blocked agent reads `No active qtask task for amber-falcon-a5. Claim one before you change files or commit: qtask next, then qtask claim ID. Work with no task: qtask notask "reason".` The reason shows in `qtask agents`, and it ends when the session claims a task. A hook that fails (a busy database, a broken settings file) prints the cause on stderr and lets the call pass.
 
 ### Side, area, and who asked
 
@@ -244,7 +356,7 @@ When the developer answers an agent's question in chat, the agent records it wit
 $ qtask answer 7 "Yes, keep the old URL" --as developer --agent fe-fix-1
 ```
 
-The question resolves as with any answer, and the event log keeps the agent's name.
+The question resolves as with any answer, and the event log keeps the agent's name. `--as CODE` does the same for an answer another agent gave by message.
 
 ### ID prefix
 
@@ -331,7 +443,7 @@ Git for Windows runs hooks with its own `sh`, so the `qtask` launcher on your PA
 
 ## Where data lives
 
-`QTASK_HOME`, default `~/.qtask`: the database `qtask.db`, plan files under `plans/`, and backups under `backups/`. qtask makes no network calls, except `publish` and `hub-pull` to the hub you name. Delete the folder and it is gone. On Linux and macOS only your user can read it.
+`QTASK_HOME`, default `~/.qtask`: the database `qtask.db`, plan files under `plans/`, and backups under `backups/`. Session IDs, session names and host names of agents stay in that database; `publish` never sends them. qtask makes no network calls, except `publish` and `hub-pull` to the hub you name. Delete the folder and it is gone. On Linux and macOS only your user can read it.
 
 Keep `QTASK_HOME` on a local disk. SQLite's WAL mode needs every process on one machine, so a network drive breaks locking, and Dropbox, OneDrive or iCloud copy the database and its `-wal` file apart, so two machines hand out the same IDs.
 
@@ -340,7 +452,10 @@ qtask needs SQLite 3.24 or newer with JSON functions. The Python builds from pyt
 | Variable | Meaning |
 |----------|---------|
 | `QTASK_HOME` | Data folder, an absolute path |
-| `QTASK_AGENT` | Agent name when `--agent` is absent |
+| `QTASK_AGENT` | Agent label when `--agent` is absent |
+| `QTASK_AGENT_CODE` | The code name to use: a bot's fixed name, or the session's code as the `session-start` hook exports it |
+| `QTASK_SESSION_ID` | A session ID to derive the code name from. Else qtask reads `CLAUDE_CODE_SESSION_ID` |
+| `QTASK_CLAUDE_SESSIONS` | Folder of Claude Code's session records, default `~/.claude/sessions`. qtask reads it to tell whether an agent's session runs |
 | `QTASK_SIDES` | Comma list of sides `next` picks from when `--side` is absent |
 | `QTASK_LIMIT` | Rows per page of a list when `--limit` is absent, 1 to 100, default 20. `0` prints every row |
 | `QTASK_CONFIG` | The global settings file, an absolute path. Default `config.toml` in `QTASK_HOME` |

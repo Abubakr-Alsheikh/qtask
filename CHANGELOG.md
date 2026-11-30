@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0 (unreleased)
+
+Agents get a stable identity, each task records who worked on it, and an agent can ask the one before it.
+
+- **Code names.** Inside a session that sets `CLAUDE_CODE_SESSION_ID` (or `QTASK_SESSION_ID`), qtask derives a code name from the session ID: two words and a hex tail, such as `amber-falcon-a5`. Every shell of the session computes the same one, a rename keeps it, `/clear` gives a new one. A code that is taken gets a longer tail. With no label, the code is the name, which ends `unknown` for such sessions. A shell with no session ID behaves as before.
+- **Label, subagents, fixed names.** `--agent` and `QTASK_AGENT` stay as a label. The first label a session uses is its own; another label inside the session is a subagent with the code `PARENT/NAME`. `QTASK_AGENT_CODE` sets a code by hand, and the new setting `fixed_agents` lists names that are their own code, such as bots. `developer` is a person.
+- **Claims match on the code.** A renamed session keeps its claims (`qtask iam --label NAME`), and another session that uses the same label gets exit 3. A claim taken by name gets the holder's code on its next write.
+- **Who worked on a task.** Roles `owner` (claim, take, a write by the holder, `set --owner`), `worker` (any other write), `reviewer` (`approve`, `reject`, a comment on someone else's task in review) and `lead` (`split`, `prompt`, `export --pack`, `join --role lead`). Creating a task records nothing.
+- New commands: `whoami`; `iam [CODE] [--adopt OLDNAME --label NAME --note TEXT]`; `who ID [--role --live]`; `contact ID [--to CODE --question TEXT]`; `agents [--live --kind]` and `agents show CODE`; `join ID --role ROLE [--did TEXT]`; `notask "reason"` and `notask --clear`. All take `--json`.
+- **Liveness.** `who`, `contact` and `agents` say `live`, `recent`, `gone` or `fixed`. qtask reads the session records under `~/.claude/sessions` (`QTASK_CLAUDE_SESSIONS`) when they exist, skips what it cannot parse, and falls back to the agent's last seen time. It never signals a process to test it.
+- **Contact.** `contact` picks the last live owner and prints the session to message and the message text; qtask sends nothing. `--question` stores the question on the task without moving it to `needs_confirm`. For a gone agent it prints what the agent left and stores the question as a note. `answer N "text" --as CODE` records an answer another agent gave by message. `inbox` and `next` also list comments addressed to your code.
+- `brief`, `prompt` and `claim` name the agents who worked on the task before you; `show` has a `Worked on by` section. JSON of `brief`, `claim` and `show` adds `participants`.
+- **Hooks.** `qtask hook session-start|prompt|pre-tool|subagent-start` read a Claude Code hook's JSON on stdin and print what that hook expects. The README has the `settings.json` lines; qtask installs nothing. A failing hook prints the cause on stderr and exits 0.
+- **The gate.** The `pre-tool` hook checks file edits and `git commit` for a session with no claimed task. New settings: `gate` (`auto`, `remind`, `block`, `off`; default `auto`) and `gate_trial_hours` (24). `auto` reminds for 24 hours after the first hook call in a data folder, then blocks. A claim by the session or a subagent under it, a task the session leads, or `qtask notask "reason"` lets the call pass, as do files under `QTASK_HOME`, `~/.claude` and the temp folder.
+- New error codes: `no_identity` and `bad_code` (exit 2), `code_taken` (exit 4), `agent_not_found` (exit 5).
+- Schema 13 adds the tables `agents` and `participants`, the nullable columns `events.agent_code`, `comments.author_code`, `commits.agent_code` and `tasks.claimed_code`, and a trigger that clears a claim's code when the claim ends. It fills both tables from the event log: each old name becomes a `legacy` agent (or a person), with owner, reviewer and worker roles from its claims, reviews and other writes. It only adds. The daily backup exports both tables.
+- **Change:** in a session with an ID and no label, `created_by`, `claimed_by` and event actors now carry the code name where they carried `unknown`. Task rows add `claimed_code`, comment rows `author_code`.
+
+Not in this release: mirroring code names to a team hub, a git hook installer, a `scan` check for code names, and a `report` section for tasks whose owner is gone.
+
 ## 0.8.0 (unreleased)
 
 Your own values and settings, in layers you can share.

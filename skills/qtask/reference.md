@@ -20,7 +20,7 @@ Lists page: `ls`, `ready`, `search`, `review`, `inbox`, `tree` (with no ID), `pl
 
 ## Procedure in detail
 
-1. **Name yourself.** Pass `--agent NAME` or set `QTASK_AGENT`. Use a distinct name per agent, such as `be-fix-5`. The name `unknown` cannot extend or share a claim.
+1. **Check who you are.** Run `qtask whoami`. Inside a session qtask gives you a code name made from the session ID; you need no `--agent`. A label is optional: `--agent NAME` or `QTASK_AGENT`. A subagent passes the name its lead gave it on each command, and its code is `PARENT/NAME`. In a shell with no session ID, pass `--agent NAME`; the name `unknown` cannot extend or share a claim.
 2. **Find work.** Run `qtask next`: it lists what is addressed to you, your idle or expired claims, then the top ready task, each with the commands to run. `qtask ready` lists everything claimable, most important first: the planned lane (status `ready`), then the backlog, then parents with open parts. Run `qtask similar TITLE` before you add a task; `add` also prints similar open tasks. Read `qtask brief ID` before you start.
 3. **Claim it.** Run `qtask claim ID`. Exit 3 means another agent holds it: pick other work. Every qtask command you run on the task (comment, todo, set, commit) renews your lease, so a claim lives as long as you work. When a lease runs out, the next qtask command releases it back to the lane it came from, with an `auto_released` event. A warning on claim means you hold more than two claims: finish or release one first.
 4. **Keep findings on the task.** Run `qtask comment ID "text"` as you learn things. Put the steps that are left in the checklist: `qtask todo ID add "text"`, then `qtask todo ID done N`. Keep the next step current with `qtask set ID --next "text"`. Record follow-ups with `qtask add` and links with `qtask set ID --pr --branch --worktree --plan`. Hand back the ID, not a long report.
@@ -38,6 +38,28 @@ Lists page: `ls`, `ready`, `search`, `review`, `inbox`, `tree` (with no ID), `pl
 - `qtask export ID --pack [DIR] --agent NAME` writes `pack.md` with the brief, the context file links, the plan path and the prompt. Without DIR it writes under `QTASK_HOME/packs/`. A folder inside a git repo exits 4 with `pack_in_repo`.
 - Split work across sides with `qtask split ID --part be --part fe`. Each agent then runs `qtask take ID --part be` (or `--part 1`) to claim its part.
 - Give a subagent the task ID and the agent name to use, or the output of `prompt`. It claims the task, comments there, hands back and closes it. Read the result with `qtask brief ID` or `qtask show ID`.
+- `prompt`, `export --pack` and `split` record your session as the task's lead. When you plan and assign with none of them, run `qtask join ID --role lead --did "what you planned"`.
+
+## Who worked on a task
+
+qtask keeps one row per agent, task and role: code name, session name at the time, first and last time, and what the agent did.
+
+| Role | Recorded when |
+|------|---------------|
+| owner | `claim`, `take`, any write while you hold the claim, the name given to `set --owner` |
+| reviewer | `approve`, `reject`, a comment on someone else's task in `needs_review` |
+| lead | `split`, `prompt`, `export --pack`, `join --role lead` |
+| worker | Any other write: `comment`, `todo`, `commit`, `set`, `ask`, `answer`, `context` |
+
+Creating a task records nothing. An agent keeps the role it has on a task for later writes; `join ID --role R` adds another one.
+
+- `qtask who ID [--role R --live]` lists them, owners first. `did` is the agent's `--did` text, else the Summary of its hand-back, else its `done` evidence, else counts.
+- Liveness: `live` (the session's record exists on this machine and its process runs; a subagent is live while its parent runs), `recent` (no record here, seen within `idle_hours`), `gone` (the process ended, or not seen for longer), `fixed` (a fixed-name agent or a person).
+- `qtask contact ID [--to CODE] [--question TEXT]` picks the last live owner, else the last live agent, and prints the session to message and the message text. Check that session in your agent list, then send it with your harness's message tool. The message carries a question, never an order. `--question` stores the question on the task and in the agent's inbox. It leaves the status alone, and `done` refuses until someone answers or resolves it. For a gone agent, `contact` prints its hand-back, last comments, commits and the plan path, and stores the question as a note.
+- An answer that came by message: `qtask answer N "its words" --as CODE`. The comment carries that agent's code and the event log keeps yours.
+- `qtask agents [--live --kind K]` lists the agents with their open claims and last seen time; `qtask agents show CODE` lists one agent's tasks.
+- `qtask iam --label NAME` renames you and your claims follow. `qtask iam CODE` moves a resumed session with a new ID back onto its old code (exit 4 with `code_taken` when that code's session still runs). `qtask iam --adopt OLDNAME` links work done under a name from before code names.
+- `qtask notask "reason"` says the session works with no task. It ends on the next `claim`, or with `qtask notask --clear`.
 
 ## Review and decisions
 
@@ -220,10 +242,10 @@ Find plans with `qtask plans`, newest first. Filter with `--day YYYY-MM-DD` or `
 |------|---------|---------------|-------------|
 | 0 | Success | | Continue |
 | 1 | Database, git, hub or unexpected error | `db_error`, `git_failed`, `os_error`, `unexpected`, `hub_error`, `hub_unreachable`, `hub_bad_answer`, `hub_link_not_saved` | Report it |
-| 2 | Bad usage or invalid value | `bad_usage`, `unknown_field`, `unknown_section`, `text_required`, `text_and_body_file`, `project_required`, `not_in_repo`, `bad_revision`, `empty_range`, `bad_prefix`, `bad_area`, `unknown_area`, `area_cycle`, `bug_template`, `handback_incomplete`, `agent_required`, `scope_required`, `bad_hub_url`, `hub_url_required`, `hub_token_required`, `hub_error` (the hub answered 422) | Fix the command. The message names the fix |
+| 2 | Bad usage or invalid value | `bad_usage`, `unknown_field`, `unknown_section`, `text_required`, `text_and_body_file`, `project_required`, `not_in_repo`, `bad_revision`, `empty_range`, `bad_prefix`, `bad_area`, `unknown_area`, `area_cycle`, `bug_template`, `handback_incomplete`, `agent_required`, `no_identity`, `bad_code`, `scope_required`, `bad_hub_url`, `hub_url_required`, `hub_token_required`, `hub_error` (the hub answered 422) | Fix the command. The message names the fix |
 | 3 | Another agent holds a valid claim | `claim_conflict` | Pick other work |
-| 4 | A rule refused | `task_closed`, `task_blocked`, `evidence_required`, `reason_required`, `already_resolved`, `done_refused` (open questions or subtasks), `open_todos` (open checklist items only), `prefix_taken`, `task_ids_found`, `publish_blocked`, `already_published`, `not_published`, `confirm_required`, `waiting_on_required`, `not_in_review`, `pack_in_repo`, `duplicate_likely` (an open task scores 90 or more: pass `--duplicate-reason` if yours differs) | Read the message and fix the cause |
-| 5 | Not found | `task_not_found`, `comment_not_found`, `todo_not_found`, `commit_not_found`, `context_not_found`, `part_not_found` | Check the ID, item number or hash |
+| 4 | A rule refused | `task_closed`, `task_blocked`, `evidence_required`, `reason_required`, `already_resolved`, `done_refused` (open questions or subtasks), `open_todos` (open checklist items only), `prefix_taken`, `task_ids_found`, `publish_blocked`, `already_published`, `not_published`, `confirm_required`, `waiting_on_required`, `not_in_review`, `pack_in_repo`, `code_taken`, `duplicate_likely` (an open task scores 90 or more: pass `--duplicate-reason` if yours differs) | Read the message and fix the cause |
+| 5 | Not found | `task_not_found`, `comment_not_found`, `todo_not_found`, `commit_not_found`, `context_not_found`, `part_not_found`, `agent_not_found` | Check the ID, item number, hash or code name |
 | 130 | Stopped with Ctrl-C | `interrupted` | Check the task with `show`, then run the command again |
 
 ## Commands
@@ -261,7 +283,7 @@ Commands that take text (`comment`, `ask`, `answer`, `todo add`) read it from th
 | `template KIND` | Body template for bug, feature, chore, content, research |
 | `resolve COMMENT_ID` | Mark a comment resolved |
 | `ask ID "question" --to AGENT [--body-file]` | Open a question. Status becomes `needs_confirm` |
-| `answer COMMENT_ID "text" [--as NAME --body-file]` | Answer and resolve. With no open question left, status returns to `in_progress` if claimed, else `ready`. `--as developer` records an answer given in chat; the event log keeps your name |
+| `answer COMMENT_ID "text" [--as NAME\|CODE --body-file]` | Answer and resolve. With no open question left, status returns to `in_progress` if claimed, else `ready`. `--as developer` records an answer given in chat, `--as CODE` one another agent gave by message; the event log keeps your name |
 | `inbox [--for AGENT]` | Open questions and comments for that agent, plus owned tasks in `needs_confirm` or `needs_review` |
 | `todo ID`, `todo ID add "text" [--body-file]`, `todo ID done N...`, `todo ID undo N...`, `todo ID rm N...` | The task's checklist |
 | `link ID --blocks ID2` or `--relates ID2`, `unlink` the same way | Manage links. An open blocker keeps ID2 out of `ready` and refuses its claim |
@@ -280,6 +302,14 @@ Commands that take text (`comment`, `ask`, `answer`, `todo add`) read it from th
 | `publish ID --scope TEXT \| --scope-file FILE [--fields LIST --kind --status --dry-run --hub-url URL]` | Send the task to the team hub after the developer confirms in a terminal. Fields: title and scope (default), checklist, priority, side, tags. Kind: the task's own when the hub has it (task, bug, feature, chore, content, research), else task. Status: backlog (default), to_do, proposed |
 | `hub-pull ID [--dry-run]` | Show the hub task's status, deploy state, git links and new events and comments. In a terminal, ask to save them as one comment |
 | `hub`, `hub set-url URL` | List the project's published tasks and hub URL, or store the URL |
+| `whoami` | Your code name, label, kind, session name, active tasks and `notask` reason. Exit 0 also with no code: JSON has `"identified": false` |
+| `iam [CODE] [--adopt OLDNAME --label NAME --note TEXT]` | Move this session onto a code it had before, link an old name, or set its label or note |
+| `who ID [--role R --live]` | The agents that worked on a task, with role, liveness and what they did |
+| `contact ID [--to CODE --question TEXT]` | Whom to ask and the message to send; what a gone agent left |
+| `agents [ls] [--live --kind K]`, `agents show CODE` | The agent registry, paged; one agent's tasks |
+| `join ID --role owner\|worker\|reviewer\|lead [--did TEXT]` | Record your part in a task by hand |
+| `notask "reason"`, `notask --clear` | Work with no task, with the reason; end it |
+| `hook session-start\|prompt\|pre-tool\|subagent-start` | Entry points for Claude Code hooks; each reads the hook JSON on stdin |
 
 Statuses: backlog, ready, in_progress, blocked, needs_review, needs_confirm, done, dropped. `ready` lists two lanes: planned (status ready) and backlog. Priorities: P0 to P3. Sides: fe, be, mobile, infra, docs, content, qa, design, other. Kinds: task, bug, feature, chore, content, research, decision, question, improvement, review.
 
