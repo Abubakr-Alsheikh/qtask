@@ -177,7 +177,7 @@ Inside a Claude Code session, qtask gives each session a code name made from its
 ```text
 $ qtask whoami
 You are amber-falcon-a5 (session).
-  code from the session ID, session a520d793, named "login work"
+  code from the session ID, session 3f9c2a1e, named "login work"
 Active task: APP-14 Fix the login redirect (claim until 2026-11-20T16:05:00Z)
 ```
 
