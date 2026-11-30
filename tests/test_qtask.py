@@ -3571,9 +3571,31 @@ class CodeNames(IdentityBase):
         who = self.js("who", task)["participants"]
         self.assertEqual([(p["code"], p["role"], p["kind"]) for p in who], [(f"{lead['code']}/w-one", "owner", "subagent")])
 
+    def test_a_row_minted_by_the_hook_takes_the_first_label_as_its_own(self):
+        start = self.hook("session-start", {"session_id": "s1", "source": "startup"})
+        self.assertIn("qtask iam --label NAME", start.stdout)
+        code = self.code("s1")
+        env = self.session("s1")
+        lead = self.js("whoami", agent="main", env=env)
+        self.assertEqual((lead["code"], lead["label"], lead["kind"]), (code, "main", "session"))
+        task = self.add()
+        self.js("claim", task, agent="main", env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("main", code)])
+        self.assertNotIn("(subagent)", self.run_qtask("whoami", agent="main", env=env).stdout)
+        # A later, different label is a subagent, as before.
+        worker = self.js("whoami", agent="w-one", env=env)
+        self.assertEqual((worker["code"], worker["kind"]), (f"{code}/w-one", "subagent"))
+        self.assertNotIn("qtask iam --label NAME", self.hook("session-start", {"session_id": "s1"}).stdout)
+        # The code the hook exported works the same way.
+        self.hook("session-start", {"session_id": "s2", "source": "startup"})
+        other = self.code("s2")
+        exported = self.js("whoami", agent="builder", env=self.session("s2", QTASK_AGENT_CODE=other))
+        self.assertEqual((exported["code"], exported["label"], exported["kind"]), (other, "builder", "session"))
+
     def test_a_label_used_as_a_subagent_becomes_the_sessions_own(self):
         env = self.session("s1")
         code = self.code("s1")
+        self.js("whoami", agent="planner", env=env)
         task = self.add()
         self.js("claim", task, agent="be-fix", env=env)
         self.assertIn("qtask iam --label be-fix", self.run_qtask("whoami", agent="be-fix", env=env).stdout)
@@ -3669,6 +3691,8 @@ class ClaimsByCode(IdentityBase):
     def test_a_takeover_of_an_expired_claim_changes_the_code(self):
         task = self.add()
         first, second = self.code("s1"), self.code("s2")
+        for sid in ("s1", "s2"):
+            self.js("whoami", agent="lead", env=self.session(sid))
         self.js("claim", task, agent="same", env=self.session("s1"))
         self.assertEqual(self.sql("SELECT claimed_code FROM tasks"), [(f"{first}/same",)])
         self.sql("UPDATE tasks SET claim_expires_at = '2000-01-01T00:00:00Z'")
@@ -3694,6 +3718,27 @@ class ClaimsByCode(IdentityBase):
         plain = self.run_qtask("iam", old)
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertIn(f"export QTASK_AGENT_CODE={old}", plain.stdout)
+
+    def test_after_a_clear_the_own_label_conflict_names_the_old_code_and_the_way_back(self):
+        task = self.add()
+        self.hook("session-start", {"session_id": "before-clear", "source": "startup"})
+        old = self.code("before-clear")
+        self.js("claim", task, agent="main", env=self.session("before-clear"))
+        cleared = self.hook("session-start", {"session_id": "after-clear", "source": "clear"})
+        self.assertIn("qtask iam CODE", cleared.stdout)
+        env = self.session("after-clear")
+        new = self.code("after-clear")
+        error = self.js("claim", task, agent="main", env=env, expect=3)["error"]
+        self.assertEqual((error["code"], error["claimed_by"], error["claimed_code"]), ("claim_conflict", "main", old))
+        self.assertIn(f"under the code {old}, and you are {new}", error["message"])
+        self.assertIn(f"qtask iam {old}", error["message"])
+        self.assertIn(f"qtask release {task} --force", error["message"])
+        # Another session's label keeps the plain message.
+        stranger = self.js("claim", task, agent="other", env=self.session("someone"), expect=3)["error"]
+        self.assertNotIn("qtask iam", stranger["message"])
+        self.js("iam", old, env=env)
+        self.js("claim", task, agent="main", env=env)
+        self.assertEqual(self.sql("SELECT claimed_by, claimed_code FROM tasks"), [("main", old)])
 
     def test_iam_refuses_a_code_whose_session_still_runs(self):
         self.add()
@@ -3894,6 +3939,7 @@ class Liveness(IdentityBase):
         task = self.add()
         env = self.session("s1")
         code = self.code("s1")
+        self.js("whoami", agent="lead", env=env)
         self.js("comment", task, "x", agent="w-one", env=env)
         self.record("s1", name="lead session")
         sub = self.state(task, f"{code}/w-one")
@@ -4072,6 +4118,33 @@ class NoTaskAndHooks(IdentityBase):
         printed = self.hook("pre-tool", self.tool("s1"))
         self.assertEqual(json.loads(printed.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_gate_clock_starts_on_the_first_reminder_and_every_reminder_names_the_time(self):
+        env = self.session("s1")
+        started = "SELECT count(*) FROM meta WHERE key = 'gate_started'"
+        # Session-start and prompt hooks, and an edit with a task, never start the trial.
+        start = self.hook("session-start", {"session_id": "s1", "source": "startup"})
+        self.assertIn("starts a 24-hour trial of reminders", start.stdout)
+        self.assertIn("24-hour trial", self.hook("prompt", {"session_id": "s1"}).stdout)
+        task = self.add()
+        self.js("claim", task, env=env)
+        self.assertEqual(self.gate(self.tool("s1"))["why"], "active_task")
+        self.js("release", task, env=env)
+        self.assertEqual(self.sql(started)[0][0], 0)
+        # However long those hooks ran, the first edit with no task gets a reminder, not a block.
+        first = self.gate(self.tool("s1"))
+        self.assertEqual((first["decision"], first["mode"]), ("remind", "remind"))
+        until = first["blocks_from"]
+        self.assertTrue(until)
+        self.assertEqual(self.sql(started)[0][0], 1)
+        self.assertIn(until, first["output"]["hookSpecificOutput"]["additionalContext"])
+        self.assertIn(f"From {until} the gate blocks", self.hook("session-start", {"session_id": "s1"}).stdout)
+        self.assertIn(f"From {until} the gate blocks", self.hook("prompt", {"session_id": "s1"}).stdout)
+        self.assertEqual(self.gate(self.tool("s1"))["blocks_from"], until)
+        # Only when the trial is over does the gate block.
+        self.sql("UPDATE meta SET value = '2020-01-01T00:00:00Z' WHERE key = 'gate_started'")
+        self.assertEqual(self.gate(self.tool("s1"))["decision"], "deny")
+        self.assertNotIn("the gate blocks", self.hook("session-start", {"session_id": "s1"}).stdout)
+
     def test_gate_setting_switches_the_mode(self):
         self.code("s1")
         self.js("config", "set", "gate", "block", "--global")
@@ -4120,10 +4193,24 @@ class NoTaskAndHooks(IdentityBase):
         self.assertEqual(self.gate(notebook)["decision"], "deny")
         for tool in ("Read", "Grep", "Glob", "WebFetch"):
             self.assertEqual(self.gate(self.tool("s1", tool))["why"], "tool_not_guarded", tool)
-        for command in ("git commit -m x", "cd repo && git commit -am 'x'", "git -C repo commit -m x", "git add . ; git commit"):
-            self.assertEqual(self.gate(self.tool("s1", "Bash", command=command))["decision"], "deny", command)
-        for command in ("git status", "git log --grep commit", "echo git commits", "git commit-tree x", "ls"):
-            self.assertEqual(self.gate(self.tool("s1", "Bash", command=command))["decision"], "allow", command)
+        commits = (
+            "git commit -m x", "cd repo && git commit -am 'x'", "git -C repo commit -m x", "git add . ; git commit",
+            "/usr/bin/git commit -m x", "git.exe commit -m x", 'git -C "my repo" commit -m x',
+            'git -c user.name="A B" commit -m x', '& "C:\\Program Files\\Git\\cmd\\git.exe" commit -m x',
+            "GIT_AUTHOR_NAME=x git commit -m y", "sudo -E git commit", "(cd repo && git commit -m x)",
+            "if true; then git commit -m x; fi", "ls\ngit commit -m x", "git --no-pager commit",
+        )
+        mentions = (
+            "git status", "git log --grep commit", "echo git commits", "git commit-tree x", "ls", "echo git commit",
+            'qtask comment APP-1 "did git commit already"', 'gh pr create --body "then run git commit later"',
+            'gh pr create --body "tests pass; git commit next"', "legit commit",
+        )
+        for shell in ("Bash", "PowerShell"):
+            for command in commits:
+                self.assertEqual(self.gate(self.tool("s1", shell, command=command))["decision"], "deny", (shell, command))
+            for command in mentions:
+                self.assertEqual(self.gate(self.tool("s1", shell, command=command))["decision"], "allow", (shell, command))
+        self.assertEqual(self.gate(self.tool("s1", "Task", command="git commit -m x"))["why"], "tool_not_guarded")
         claude = Path.home() / ".claude" / "plans" / "note.md"
         for free in (Path(self.home) / "plans" / "p.md", Path(tempfile.gettempdir()) / "scratch.py", claude):
             self.assertEqual(self.gate(self.tool("s1", file_path=str(free)))["why"], "free_path", free)

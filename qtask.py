@@ -2300,7 +2300,17 @@ GATE_TRIAL_HOURS = 24
 GATE_STARTED_KEY = "gate_started"
 HOOKS = ("session-start", "prompt", "pre-tool", "subagent-start")
 GATED_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-GIT_COMMIT_RE = re.compile(r"(?:^|[;&|(]\s*|\s)git\s+(?:-[cC]\s+\S+\s+|--?[\w-]+(?:=\S+)?\s+)*commit(?:\s|$)")
+SHELL_TOOLS = ("Bash", "PowerShell")
+_WORD = r"""(?:[^\s"';&|()]|"[^"]*"|'[^']*')+"""
+# git in command position: wrappers such as sudo or env and VAR=value first, a path or .exe allowed,
+# then global options (values may be quoted), then the commit subcommand.
+GIT_COMMIT_RE = re.compile(
+    r"\s*(?:(?:sudo|command|env|exec|nohup|time|then|do|else)\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*"
+    rf"|[A-Za-z_]\w*=(?:{_WORD})?\s+)*"
+    r"""(?:"(?:[^"\n]*[\\/])?[Gg]it(?:\.exe)?"|'(?:[^'\n]*[\\/])?[Gg]it(?:\.exe)?'|(?:[^\s"';&|()]*[\\/])?[Gg]it(?:\.exe)?)"""
+    rf"(?:\s+(?:-[cC]\s+{_WORD}|--(?:git-dir|work-tree|namespace|config-env|exec-path)\s+{_WORD}|--?[\w-]+(?:={_WORD})?))*"
+    r"\s+commit(?![\w.-])"
+)
 SEEN_SECONDS = 60
 SEEN_BUSY_MS = 250
 SESSION_FILES = 500
@@ -2532,6 +2542,14 @@ def resolve_identity(ctx, session_id=None):
         base, source = session_agent(ctx, sid, label), "session"
     if base is None:
         return
+    if (base["kind"] == "session" and base["label"] is None and label
+            and label not in (base["code"], UNKNOWN_AGENT, SYSTEM_ACTOR)):
+        # A row with no label (minted by a hook or a bare command): the first label used is the session's own.
+        with short_tx(conn):
+            current = agent_row(conn, base["code"], follow=False)
+            if current is not None and current["label"] is None:
+                own_label(conn, current, label)
+        base = agent_row(conn, base["code"], follow=False) or base
     ctx.base, ctx.code_source = base, source
     if base["kind"] != "session" or label is None or label in (base["code"], base["label"]):
         ctx.code, ctx.kind = base["code"], base["kind"]
@@ -2677,6 +2695,17 @@ def merge_agents(conn, old, new):
     conn.execute("DELETE FROM participants WHERE agent_code = ?", (old,))
     conn.execute("UPDATE agents SET alias_of = ?, session_id = NULL WHERE code = ?", (new, old))
     conn.execute("UPDATE agents SET alias_of = ? WHERE alias_of = ?", (new, old))
+
+
+def own_label(conn, base, label):
+    """Make a label the session's own. Its claims follow; work done under it as a subagent joins the session."""
+    code = base["code"]
+    conn.execute("UPDATE agents SET label = ? WHERE code = ?", (label, code))
+    under = agent_row(conn, f"{code}/{label}", follow=False)
+    if under is not None and not under["alias_of"]:
+        move_claims(conn, "claimed_code = ?", (under["code"],), label, code)
+        merge_agents(conn, under["code"], code)
+    return move_claims(conn, "claimed_code = ?", (code,), label, code)
 
 
 def move_claims(conn, where, params, label, code):
@@ -2850,10 +2879,11 @@ def led_tasks(ctx, base):
     return [{k: r[k] for k in r.keys()} for r in rows]
 
 
-def gate_mode(ctx):
+def gate_mode(ctx, start=False):
     """
     (mode, when blocking starts or None). The gate setting: off, remind, block, or auto. auto
-    reminds for gate_trial_hours after the first hook call on this data folder, then blocks.
+    reminds for gate_trial_hours from the first reminder the pre-tool hook delivers in this data
+    folder, then blocks. start: this call delivers a reminder, so start the clock if it has not.
     """
     mode = ctx.cfg.get("gate")
     if mode != "auto":
@@ -2862,6 +2892,8 @@ def gate_mode(ctx):
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (GATE_STARTED_KEY,)).fetchone()
     started = row["value"] if row else None
     if started is None:
+        if not start:
+            return "remind", None
         started = now()
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (GATE_STARTED_KEY, started))
@@ -2871,6 +2903,19 @@ def gate_mode(ctx):
     except ValueError:
         return "remind", None
     return ("remind", until) if now() < until else ("block", until)
+
+
+def gate_notice(ctx, mode, until):
+    """The line that says when the auto gate starts to block, or None."""
+    if ctx.cfg.get("gate") != "auto" or mode == "block":
+        return None
+    if until:
+        return f"From {until} the gate blocks file edits and commits with no task."
+    hours = ctx.cfg.get("gate_trial_hours")
+    return (
+        f"The first edit or commit with no task starts a {hours:g}-hour trial of reminders; "
+        "after it the gate blocks them."
+    )
 
 
 def free_path(raw, cwd=None):
@@ -2893,6 +2938,31 @@ def free_path(raw, cwd=None):
     return False
 
 
+def command_starts(text):
+    """Where a command can start: the beginning, and after ; & | ( or a line break outside quotes."""
+    yield 0
+    quote, i = None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch == "\\":
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";&|(\n":
+            yield i + 1
+        i += 1
+
+
+def runs_git_commit(command):
+    """True when a shell command runs git commit, not when it only mentions the words."""
+    return any(GIT_COMMIT_RE.match(command, pos) for pos in command_starts(command))
+
+
 def gate_check(ctx, payload):
     """
     Decide on one tool call: allow, remind or deny, with the reason. Only file edits and git
@@ -2905,8 +2975,8 @@ def gate_check(ctx, payload):
     if tool in GATED_TOOLS:
         if free_path(tool_input.get("file_path") or tool_input.get("notebook_path"), payload.get("cwd")):
             return {**result, "why": "free_path"}
-    elif not (tool == "Bash" and isinstance(tool_input.get("command"), str)
-              and GIT_COMMIT_RE.search(tool_input["command"])):
+    elif not (tool in SHELL_TOOLS and isinstance(tool_input.get("command"), str)
+              and runs_git_commit(tool_input["command"])):
         return result
     mode, until = gate_mode(ctx)
     result.update(mode=mode, blocks_from=until)
@@ -2925,6 +2995,10 @@ def gate_check(ctx, payload):
         f"No active qtask task for {base['code']}. Claim one before you change files or commit: qtask next, "
         "then qtask claim ID. Work with no task: qtask notask \"reason\"."
     )
+    if mode == "remind" and until is None and ctx.cfg.get("gate") == "auto":
+        # The first reminder this data folder sees: the trial starts now.
+        mode, until = gate_mode(ctx, start=True)
+        result.update(mode=mode, blocks_from=until)
     if mode == "remind":
         if until:
             message += f" From {until} this check blocks edits and commits."
@@ -4218,11 +4292,22 @@ def cmd_claim(ctx):
             if old["status"] == "blocked" or blockers:
                 why = f"blocked by {', '.join(blockers)}" if blockers else "in status blocked"
                 raise refused("task_blocked", f"{task_id} is {why}.", blocked_by=blockers)
+            message = f"{task_id} is claimed by {old['claimed_by']} until {old['claim_expires_at']}."
+            held = old["claimed_code"]
+            if (old["claimed_by"] == ctx.agent and held and ctx.code
+                    and held.split("/")[0] != ctx.code.split("/")[0]):
+                # The caller's own label under another code: often this session before a clear or a restart.
+                message = (
+                    f"{task_id} is claimed by {old['claimed_by']} under the code {held}, and you are {ctx.code}, "
+                    f"until {old['claim_expires_at']}. If {held} was you before a clear or a restart, move onto it: "
+                    f"qtask iam {shell_word(held.split('/')[0])}. Or free the task: qtask release {task_id} --force"
+                )
             raise QtaskError(
                 "claim_conflict",
-                f"{task_id} is claimed by {old['claimed_by']} until {old['claim_expires_at']}.",
+                message,
                 EXIT_CLAIMED,
                 claimed_by=old["claimed_by"],
+                claimed_code=held,
                 claim_expires_at=old["claim_expires_at"],
             )
         stamp_claim(ctx, task_id)
@@ -6148,13 +6233,7 @@ def cmd_iam(ctx):
                 merge_agents(conn, old["code"], base["code"])
                 done.append(f"{adopt} is now part of {base['code']}.")
         if label is not None and label != (base["label"] or base["code"]):
-            conn.execute("UPDATE agents SET label = ? WHERE code = ?", (label, base["code"]))
-            # Work this session did under the label before it was its own counted as a subagent's.
-            under = agent_row(conn, f"{base['code']}/{label}", follow=False)
-            if under is not None and not under["alias_of"]:
-                move_claims(conn, "claimed_code = ?", (under["code"],), label, base["code"])
-                merge_agents(conn, under["code"], base["code"])
-            moved = move_claims(conn, "claimed_code = ?", (base["code"],), label, base["code"])
+            moved = own_label(conn, base, label)
             done.append(
                 f"Label: {label}." + (f" Your {plural(len(moved), 'claim')} moved with it: {', '.join(moved)}." if moved else "")
             )
@@ -6512,17 +6591,26 @@ def cmd_hook(ctx):
                     data["env_file"] = env_file
                 except OSError as exc:
                     print(f"qtask: warning: could not write {env_file}: {exc}", file=sys.stderr)
-            if ctx.minted and source == "resume":
+            notice = gate_notice(ctx, mode, until)
+            if notice and not claims and not base["no_task_reason"]:
+                lines.append(notice)
+            if ctx.minted and source in ("resume", "clear"):
                 lines.append("If you worked here before under another code, move onto it: qtask iam CODE")
+            if not base["label"]:
+                lines.append(
+                    "To use a label such as --agent NAME, set it once: qtask iam --label NAME. Or pass the same "
+                    "--agent NAME on every command; the first label you use becomes this session's own."
+                )
             lines.append(
                 "Picking up a task others touched: qtask who ID, then qtask contact ID before you redo their work."
             )
             data["output"] = "\n".join(lines)
         elif name == "prompt":
             if not claims and not base["no_task_reason"] and mode != "off":
+                notice = gate_notice(ctx, mode, until)
                 data["output"] = (
                     f"qtask: {base['code']} has no active task. Before you change files: qtask next, then "
-                    "qtask claim ID. Work with no task: qtask notask \"reason\"."
+                    "qtask claim ID. Work with no task: qtask notask \"reason\"." + (f" {notice}" if notice else "")
                 )
         elif name == "subagent-start":
             agent_type = payload.get("agent_type")

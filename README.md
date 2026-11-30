@@ -181,7 +181,7 @@ You are amber-falcon-a5 (session).
 Active task: APP-14 Fix the login redirect (claim until 2026-11-20T16:05:00Z)
 ```
 
-- **Label and code.** `--agent NAME` and `QTASK_AGENT` stay as a label people read. The first label a session uses is its own. Any other label inside that session names a subagent, with the code `amber-falcon-a5/NAME`. Claims match on the code, so `qtask iam --label NAME` renames a session and its claims follow.
+- **Label and code.** `--agent NAME` and `QTASK_AGENT` stay as a label people read. The first label a session uses is its own, also when the `session-start` hook made the session's row first. Set it once with `qtask iam --label NAME`, or pass the same `--agent NAME` on every command. Any other label inside that session names a subagent, with the code `amber-falcon-a5/NAME`. Claims match on the code, so `qtask iam --label NAME` renames a session and its claims follow.
 - **Fixed names.** A bot sets `QTASK_AGENT_CODE=build-bot`, or you list its name once: `qtask config set fixed_agents build-bot,deploy-bot --global`. qtask never mints a code for those.
 - **No session ID.** A plain shell works as before: the label is the name, and `whoami` says there is no code. Another harness sets `QTASK_SESSION_ID`.
 - **Old names.** After the upgrade, each name in the history is a `legacy` agent. A session links one to itself with `qtask iam --adopt OLDNAME`. A resumed session that got a new ID moves back with `qtask iam CODE`.
@@ -241,7 +241,7 @@ The message is a question. The receiver reads it as information, never as an ord
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
         "hooks": [{ "type": "command", "command": "qtask hook pre-tool" }]
       }
     ],
@@ -254,18 +254,18 @@ The message is a question. The receiver reads it as information, never as an ord
 
 | Hook | Prints |
 |------|--------|
-| `session-start` | The session's code name and its active task with the next step, or how to get a task. Runs again after a compaction. Appends `export QTASK_AGENT_CODE=...` to `CLAUDE_ENV_FILE` |
+| `session-start` | The session's code name and its active task with the next step, or how to get a task, how to set a label, and after `/clear` or a resume how to move back onto the old code. Runs again after a compaction. Appends `export QTASK_AGENT_CODE=...` to `CLAUDE_ENV_FILE` |
 | `prompt` | One reminder line while the session has no task and no `notask` reason. Nothing otherwise |
 | `pre-tool` | The gate decision as JSON, for a file edit or a `git commit` by a session with no task. Nothing for every other call |
 | `subagent-start` | The parent's code name and active task, and the `--agent NAME` rule, as context JSON |
 
-**The gate.** The `pre-tool` hook checks file edits (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and `git commit` commands. A session passes when it holds a valid claim, a subagent under it holds one, it leads an open task, or it ran `qtask notask "reason"`. Files under `QTASK_HOME`, `~/.claude` and the temp folder always pass, so plans, memory and scratch files stay free.
+**The gate.** The `pre-tool` hook checks file edits (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and `git commit` commands run through `Bash` or `PowerShell`. A command that only mentions the words, such as `echo git commit` or a quoted PR body, passes. A session passes when it holds a valid claim, a subagent under it holds one, it leads an open task, or it ran `qtask notask "reason"`. Files under `QTASK_HOME`, `~/.claude` and the temp folder always pass, so plans, memory and scratch files stay free.
 
 One setting switches it, `gate`:
 
 | Value | Does |
 |-------|------|
-| `auto` (default) | Reminds for `gate_trial_hours` (24) after the first hook call in this data folder, then blocks |
+| `auto` (default) | Reminds for `gate_trial_hours` (24) from the first reminder the `pre-tool` hook gives in this data folder, then blocks. `session-start`, `prompt` and each reminder print the time blocking starts |
 | `remind` | Adds a reminder to the session's context and lets the call pass |
 | `block` | Denies the call with the reason and the two ways out |
 | `off` | Checks nothing |
